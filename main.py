@@ -306,7 +306,8 @@ def load_replay():
     if not missing:
         return
 
-    start = datetime.now(timezone.utc)
+    # Earlier than now, because the clock of the server can be behind
+    start = datetime.now(timezone.utc) - REPLAY_OVERLAP
 
     if os.environ.get('FROM'):
         start = parse_timestamp(os.environ['FROM'])

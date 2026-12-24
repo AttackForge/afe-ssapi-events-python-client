@@ -79,8 +79,8 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
   replay would include. A file with only a timestamp, as earlier versions wrote, applies to every type. It
   is read only as the client starts, so a file that cannot be written matters only once the client is
   restarted. It is overwritten without being emptied first, so a failed write keeps what it holds. An
-  event type with no stored position starts from `FROM`, or else from the current time, which is stored
-  once the subscription succeeds.
+  event type with no stored position starts from `FROM`, or else from ten minutes before the current
+  time, as the server's clock can be behind. That is stored once the subscription succeeds.
 
 ## Conventions
 

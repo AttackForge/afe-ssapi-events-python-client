@@ -146,5 +146,5 @@ To receive events from an earlier time, stop the client, delete `.replay_timesta
 client with the environment variable `FROM` set to that time e.g. `FROM="2026-01-01T00:00:00.000Z"`.
 `FROM` has no effect on an event type that is in `.replay_timestamp`. Every type in `EVENTS` is, once the
 client has subscribed without `FROM` or has handled an event. A type that you add later is not, so it
-starts from `FROM`, or from the time the client starts. One that you remove and add back still is, so it
-continues from its old position.
+starts from `FROM`, or from ten minutes before the client starts. One that you remove and add back still
+is, so it continues from its old position.
