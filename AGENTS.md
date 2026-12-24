@@ -74,7 +74,9 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
 - **Reconnect:** `connect()` loops, and prints to stderr why a connection ended or could not be made. Connecting
   can take 30 seconds. The wait before the next connection is 1 second, and doubles, up to 1 minute, with
   each connection in a row that fails or ends before every subscribe request is answered. After a `401`
-  it is 5 minutes, as the server also sends that when it could not read the API key. The client also
+  it is 5 minutes: the API key is missing or wrong, or the account of its owner has expired or is inactive, and
+  the server can accept the key again, for example once the account is active again. Older versions of AttackForge
+  also send a `401` when they could not read the key, where current ones send a `500`. The client also
   reconnects every hour, because the server stops sending an event type when access to it is lost, and
   does not start again by itself. Subscribing again on the open connection would not end a replay under
   way, whose events would then arrive twice.

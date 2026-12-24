@@ -52,7 +52,8 @@ REMEMBERED_EVENTS = 1000
 CONNECT_TIMEOUT = 30
 SUBSCRIBE_TIMEOUT = 30
 
-# The server sends a heartbeat every 30 seconds
+# How long the client goes without any data before it connects again. The server sends a heartbeat every 25 seconds
+# by default.
 HEARTBEAT_TIMEOUT = 30 + 1
 
 # How long after the last heartbeat reply to send another one, without a heartbeat to answer. The server closes a
@@ -76,8 +77,8 @@ MAX_MESSAGE_SIZE = 100 * 1024 * 1024
 RETRY_DELAY = 1
 MAX_RETRY_DELAY = 60
 
-# The wait after a 401. The API key is probably not valid, but the server also sends this when it could not
-# read the key.
+# The wait after a 401. The server refused the API key, but can accept it again, for example once the account of
+# its owner is active again. Older versions of AttackForge also send this when they could not read the key.
 UNAUTHORIZED_DELAY = 5 * 60
 
 # Connections in a row that failed, or ended before every subscribe request had an answer
