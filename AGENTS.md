@@ -58,13 +58,19 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
   such as `PORT`. Only a refused subscription, `SIGINT` or `SIGTERM` ends the client, each through
   `sys.exit()`, so do not catch `SystemExit` or use a bare `except:`.
 - **Replay:** each event type has a replay position of its own. With one for all, the other types would
-  move it on while the server is not sending a type, and what was missed of that type would be lost. An
-  event's `params.timestamp` becomes the position of its type, and is sent as `from` on the next
-  subscribe. This is after `notification()` returns, so an event whose handler fails, or is interrupted,
-  is replayed. The exception is one that shares its timestamp with an event of its type already handled,
-  or has an earlier one: the server sends only what is later than `from`.
+  move it on while the server is not sending a type, and what was missed of that type would be lost. The
+  position is sent as `from` on the next subscribe, and the server sends only what is later. It can
+  publish an event after another with a later timestamp, so the position is ten minutes before the
+  latest `params.timestamp` handled. It moves on after `notification()` returns, so an event whose
+  handler fails, or is interrupted, is replayed, unless it is ten minutes or more older than an event of
+  its type already handled.
+- **Repeats:** a replay includes events already handled. The client skips those, by a hash of the method and
+  the whole of `params`. A replayed event holds the fields the user has access to at that time, so after a
+  change of access it does not match and is handled again. That is deliberate: matching on the timestamp
+  and record ID instead could drop one of two changes to a record in the same millisecond.
 - **Stored positions:** `.replay_timestamp` in the working directory has a line with the position and name
-  of each event type. A file with only a timestamp, as earlier versions wrote, applies to every type. It
+  of each event type, then one with the timestamp, hash and event type of each handled event that a
+  replay would include. A file with only a timestamp, as earlier versions wrote, applies to every type. It
   is read only as the client starts, so a file that cannot be written matters only once the client is
   restarted. It is overwritten without being emptied first, so a failed write keeps what it holds. An
   event type with no stored position starts from `FROM`, or else from the current time, which is stored
