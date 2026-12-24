@@ -158,6 +158,27 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.accept_subscription()
         self.assertIn('Subscription request {} timed out'.format(subscription['id']), self.output)
 
+    async def test_waits_for_a_response_that_is_behind_events(self):
+        await self.start_client(replace={'asyncio.sleep(5)': 'asyncio.sleep(1)'})
+        websocket = await self.wait_for(self.connections.get())
+        subscription = await self.receive(websocket)
+
+        for _ in range(5):
+            await self.send(websocket, method='vulnerability-created', params={})
+            await asyncio.sleep(0.3)
+
+        await self.send(websocket, result=subscription['params']['events'], id=subscription['id'])
+        await self.wait_for_output('Subscribed to the following events:')
+        self.assertNotIn('timed out', self.output)
+
+    async def test_continues_after_a_response_to_an_unknown_request(self):
+        await self.start_client()
+        websocket, _ = await self.accept_subscription()
+
+        await self.send(websocket, result=[], id='unknown')
+        await self.send(websocket, method='heartbeat', id='heartbeat-1')
+        self.assertEqual((await self.receive(websocket))['id'], 'heartbeat-1')
+
     async def test_answers_a_heartbeat(self):
         await self.start_client()
         websocket, _ = await self.accept_subscription()
