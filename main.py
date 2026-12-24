@@ -56,11 +56,11 @@ async def connect():
 
     headers = { 'X-SSAPI-KEY': os.environ['X_SSAPI_KEY'] }
 
-    # Comment out the following out if using self-signed certificates
+    # Comment out the following if using self-signed certificates
     ssl_context = ssl.create_default_context()
 
-    # Uncomment the following if using self-signed certificates
-    #ssl_context = ssl.create_default_context(purpose=ssl.Purpose.SERVER_AUTH)
+    # Uncomment the following if using self-signed certificates, with the path to your certificate
+    #ssl_context = ssl.create_default_context(cafile='/path/to/certificate.pem')
 
     async with websockets.connect(
         uri, ping_interval=None, ping_timeout=None, ssl=ssl_context, additional_headers=headers
