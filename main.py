@@ -552,6 +552,8 @@ def store_replay():
     try:
         # Not emptied first, so that a write that fails leaves the stored positions as they were. Then the empty line
         # and the rest of the older file are removed. A client that stops before that ignores them when it starts.
+        # One that stops during the write can start from the older positions, the same as if it had stopped just before.
+        # Replacing the file with a new one would not change that, and fails when the file itself is a mount.
         content = ''.join(lines)
 
         with open('.replay_timestamp', 'w', encoding='utf-8', newline='\n', opener=open_without_emptying) as f:
