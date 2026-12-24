@@ -90,6 +90,17 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn('Environment variable {} is undefined'.format(name), result.stderr)
 
+    async def test_exits_when_a_variable_is_not_valid(self):
+        for name, value in [('EVENTS', ' , '), ('FROM', 'yesterday'), ('FROM', '2026-01-01T00:00:00')]:
+            with self.subTest(name, value=value):
+                result = await asyncio.to_thread(
+                    subprocess.run, [sys.executable, MAIN], cwd=self.directory, env={**self.env, name: value},
+                    capture_output=True, text=True, timeout=TIMEOUT
+                )
+
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('Environment variable {} '.format(name), result.stderr)
+
     async def test_sends_the_api_key_and_subscribes_to_the_events(self):
         await self.start_client()
         websocket, subscription = await self.accept_subscription()
@@ -178,7 +189,45 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.start_client()
         _, subscription = await self.accept_subscription()
 
-        self.assertEqual(subscription['params']['from'], timestamp)
+        # A file with only a timestamp, as earlier versions stored, is for every event type
+        self.assertEqual(subscription['params'], {
+            'events': ['vulnerability-created', 'vulnerability-updated'],
+            'from': timestamp
+        })
+
+    async def test_replays_each_event_type_from_its_own_position(self):
+        await self.start_client()
+        websocket, _ = await self.accept_subscription()
+
+        timestamp = '2026-01-02T03:04:05.678Z'
+        await self.send(websocket, method='vulnerability-created', params={'timestamp': timestamp})
+        await self.wait_for_output('method: vulnerability-created')
+        await websocket.close(code=1011)
+
+        expected = {'vulnerability-created': timestamp, 'vulnerability-updated': FROM}
+        _, positions = await self.accept_subscriptions(2)
+        self.assertEqual(positions, expected)
+
+        # Also after a restart, where FROM is only for a type without a stored position
+        await self.stop_client()
+        self.env['EVENTS'] += ', project-created'
+        self.env['FROM'] = '2026-01-01T12:00:00.000Z'
+        await self.start_client()
+        _, positions = await self.accept_subscriptions(3)
+        self.assertEqual(positions, {**expected, 'project-created': self.env['FROM']})
+
+    async def test_subscribes_again_at_an_interval(self):
+        await self.start_client(replace={'RESUBSCRIBE_INTERVAL = 60 * 60': 'RESUBSCRIBE_INTERVAL = 0.5'})
+        websocket, _ = await self.accept_subscription()
+
+        # The client stays connected when it is refused
+        subscription = await self.receive(websocket)
+        self.assertEqual(subscription['params']['from'], FROM)
+        await self.send(websocket, id=subscription['id'], error={'code': -32001, 'message': 'refused'})
+        await self.wait_for_output('Subscription request {} failed - trying again later'.format(subscription['id']))
+
+        subscription = await self.receive(websocket)
+        self.assertEqual(subscription['method'], 'subscribe')
 
     async def test_replays_from_the_environment_when_the_stored_timestamp_is_invalid(self):
         for content in ['', '2026-01-02T03:04']:
@@ -350,21 +399,27 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.server.close()
         await self.server.wait_closed()
 
-    # Integration code, when given, replaces notification() in a copy of the client
-    async def start_client(self, integration=None):
+    # Integration code, when given, replaces notification() in a copy of the client.
+    # So does each value of replace, for the text that is its key.
+    async def start_client(self, integration=None, replace={}):
         main = MAIN
 
         if integration is not None:
+            start = 'asyncio.run(main())'
+            replacement = 'def notification(method, params):\n    {}\n\n'.format(integration)
+            replace = {**replace, start: replacement + start}
+
+        if replace:
             with open(MAIN, encoding='utf-8') as f:
                 source = f.read()
 
-            start = 'asyncio.run(main())'
-            self.assertEqual(source.count(start), 1)
-            replacement = 'def notification(method, params):\n    {}\n\n'.format(integration)
+            for old, new in replace.items():
+                self.assertEqual(source.count(old), 1, old)
+                source = source.replace(old, new)
 
             main = os.path.join(self.directory, 'main.py')
             with open(main, 'w', encoding='utf-8') as f:
-                f.write(source.replace(start, replacement + start))
+                f.write(source)
 
         self.client = await asyncio.create_subprocess_exec(
             sys.executable, main, cwd=self.directory, env=self.env,
@@ -420,6 +475,19 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.send(websocket, result=subscription['params']['events'], id=subscription['id'])
 
         return websocket, subscription
+
+    # The same for a number of requests, one for each replay position. Returns the position of each event type.
+    async def accept_subscriptions(self, count):
+        websocket = await self.wait_for(self.connections.get())
+        positions = {}
+
+        for _ in range(count):
+            subscription = await self.receive(websocket)
+            events = subscription['params']['events']
+            positions.update(dict.fromkeys(events, subscription['params']['from']))
+            await self.send(websocket, result=events, id=subscription['id'])
+
+        return websocket, positions
 
     async def receive(self, websocket):
         return json.loads(await self.wait_for(websocket.recv()))

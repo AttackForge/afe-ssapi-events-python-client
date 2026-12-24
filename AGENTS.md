@@ -37,16 +37,19 @@ All configuration is through environment variables:
 | `EVENTS` | yes | Comma-separated event types to subscribe to |
 | `X_SSAPI_KEY` | yes | API key, sent as the `X-SSAPI-KEY` header |
 | `PORT` | no | Defaults to 443 |
-| `FROM` | no | ISO 8601 timestamp to replay events from. Used only when `.replay_timestamp` does not hold a valid timestamp. |
+| `FROM` | no | ISO 8601 timestamp to replay events from. Used as the client starts, for each event type without a valid position in `.replay_timestamp`. |
 
 ## How it works
 
 Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency). It speaks JSON-RPC
 2.0 over a WebSocket to `/api/ss/events`:
 
-- **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from`. If
-  the server refuses the request, the client closes the connection and exits, with code 0. If there is
-  no response within 5 seconds, it closes the connection and reconnects.
+- **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from` for each
+  different replay position, with the event types that have it. If the server refuses a request, the
+  client closes the connection and exits, with code 0. If there is no response within 5 seconds, it
+  closes the connection and reconnects. While connected, it subscribes again every hour, because the
+  server stops sending an event type when access to it is lost, and does not start again by itself. A
+  refusal then is only printed.
 - **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
   seconds without one, the client closes the connection. The library's own pings are turned off.
@@ -54,14 +57,18 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
   and prints the reason to stderr. That includes a rejected API key and a setting that is not valid,
   such as `PORT`. Only a refused subscription, `SIGINT` or `SIGTERM` ends the client, each through
   `sys.exit()`, so do not catch `SystemExit` or use a bare `except:`.
-- **Replay:** each event's `params.timestamp` is written to `.replay_timestamp` in the working
-  directory, and is sent as `from` on the next subscribe. It is stored after `notification()` returns,
-  so an event whose handler fails, or is interrupted, is replayed. The exception is one that shares its
-  timestamp with an event already handled, or has an earlier one: the server sends only what is later
-  than `from`. The timestamp is also kept in memory, which
-  reconnects use, so a file that cannot be written matters only once the client is restarted. With
-  neither a stored timestamp nor `FROM`, the client starts from the current time, and stores
-  that once the subscription succeeds.
+- **Replay:** each event type has a replay position of its own. With one for all, the other types would
+  move it on while the server is not sending a type, and what was missed of that type would be lost. An
+  event's `params.timestamp` becomes the position of its type, and is sent as `from` on the next
+  subscribe. This is after `notification()` returns, so an event whose handler fails, or is interrupted,
+  is replayed. The exception is one that shares its timestamp with an event of its type already handled,
+  or has an earlier one: the server sends only what is later than `from`.
+- **Stored positions:** `.replay_timestamp` in the working directory has a line with the position and name
+  of each event type. A file with only a timestamp, as earlier versions wrote, applies to every type. It
+  is read only as the client starts, so a file that cannot be written matters only once the client is
+  restarted. It is overwritten without being emptied first, so a failed write keeps what it holds. An
+  event type with no stored position starts from `FROM`, or else from the current time, which is stored
+  once the subscription succeeds.
 
 ## Conventions
 
