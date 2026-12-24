@@ -180,6 +180,18 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(subscription['params']['from'], timestamp)
 
+    async def test_replays_from_the_environment_when_the_stored_timestamp_is_invalid(self):
+        for content in ['', '2026-01-02T03:04']:
+            with self.subTest(content):
+                with open(os.path.join(self.directory, '.replay_timestamp'), 'w') as f:
+                    f.write(content)
+
+                await self.start_client()
+                _, subscription = await self.accept_subscription()
+
+                self.assertEqual(subscription['params']['from'], FROM)
+                await self.stop_client()
+
     async def test_reconnects_and_replays_from_the_last_event(self):
         await self.start_client()
         websocket, _ = await self.accept_subscription()

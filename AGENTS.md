@@ -37,7 +37,7 @@ All configuration is through environment variables:
 | `EVENTS` | yes | Comma-separated event types to subscribe to |
 | `X_SSAPI_KEY` | yes | API key, sent as the `X-SSAPI-KEY` header |
 | `PORT` | no | Defaults to 443 |
-| `FROM` | no | ISO 8601 timestamp to replay events from. Used only when `.replay_timestamp` cannot be read. |
+| `FROM` | no | ISO 8601 timestamp to replay events from. Used only when `.replay_timestamp` does not hold a valid timestamp. |
 
 ## How it works
 
