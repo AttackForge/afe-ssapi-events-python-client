@@ -34,7 +34,7 @@ In order to access the Self-Service Events API, you must meet the following cond
 
   * You must have a valid Self-Service API key;
   * You must be provided with access to Events by the Administrators;
-  * You must have Python3 installed
+  * You must have Python 3.11 or later installed
   * You must have PIP installed
   * You must have Network access to your AttackForge Enterprise tenant
 
@@ -92,7 +92,7 @@ Using PIP, install dependancies.
 
 Alternatively, you can install the dependency directly:
 
-	$ pip3 install websockets
+	$ pip3 install websockets==17.4
 
 ### Step 3: Run client
 Run following command, substituting variables below with your configuration details:
