@@ -252,12 +252,12 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.send(websocket, method='heartbeat', id='heartbeat-1')
         self.assertEqual((await self.receive(websocket))['id'], 'heartbeat-1')
 
-    async def test_keeps_the_last_timestamp_after_one_that_is_not_a_string(self):
+    async def test_keeps_the_last_timestamp_after_one_that_is_not_valid(self):
         await self.start_client()
         websocket, _ = await self.accept_subscription()
 
         timestamp = '2026-01-02T03:04:05.678Z'
-        for value in [timestamp, None, 1]:
+        for value in [timestamp, None, 1, '', '2026-01-02']:
             await self.send(websocket, method='vulnerability-created', params={'timestamp': value})
 
         # Still the same connection

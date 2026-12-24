@@ -123,8 +123,11 @@ async def process(websocket, message):
                 notification(payload['method'], params)
 
                 # Only once the event is handled, so that one that fails is replayed
-                if isinstance(params, dict) and isinstance(params.get('timestamp'), str):
-                    store_replay_timestamp(params['timestamp'])
+                timestamp = params.get('timestamp') if isinstance(params, dict) else None
+
+                # The length that load_replay_timestamp() expects
+                if isinstance(timestamp, str) and len(timestamp) == 24:
+                    store_replay_timestamp(timestamp)
 
         elif 'result' in payload and 'id' in payload:
             await success(websocket, payload['result'], payload['id'])
