@@ -291,7 +291,8 @@ def handle_event(connection, method, params):
         start = timestamp - timedelta(milliseconds=1)
 
         # The first event shows that the replay started too late, so others before it can still arrive, and the
-        # position stays there. Those from before FROM are not wanted.
+        # position stays there. Those from before FROM are not wanted. After an upgrade, this can repeat events
+        # that the earlier version handled, but it stored nothing to tell them from missed ones.
         if not handled:
             earliest = timestamp - REPLAY_OVERLAP
             start = min(start, max(earliest, replay_from() or earliest))
