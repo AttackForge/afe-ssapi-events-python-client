@@ -226,12 +226,12 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         websocket, _ = await self.accept_subscription()
 
         # The late event can share the timestamp of the last one, or have an earlier one
-        handled = [{'timestamp': TIMESTAMP, 'id': 'first'}, {'timestamp': REPLAY_FROM, 'id': 'at-the-start'}]
+        handled = [{'timestamp': TIMESTAMP, 'id': 'first'}, {'timestamp': '2026-01-02T03:00:00.000Z', 'id': 'second'}]
         late = [{'timestamp': TIMESTAMP, 'id': 'equal'}, {'timestamp': '2026-01-02T02:54:05.679Z', 'id': 'earlier'}]
 
         for params in handled:
             await self.send(websocket, method='vulnerability-created', params=params)
-        await self.wait_for_output('handled at-the-start')
+        await self.wait_for_output('handled second')
 
         for restart, params in zip([False, True], late):
             if restart:
@@ -403,6 +403,42 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(subscription['params']['from'], FROM)
                 await self.stop_client()
 
+    async def test_replays_a_failed_event_that_is_not_later_than_a_handled_one(self):
+        works = "print('handling', params['id'])"
+        fails = works + "\n    if params['id'] == 'fails': raise Exception('failed')"
+
+        # The second is before the position, where the replay otherwise starts
+        for timestamp, position in [(TIMESTAMP, REPLAY_FROM), (REPLAY_FROM, '2026-01-02T02:54:05.677Z')]:
+            with self.subTest(timestamp):
+                await self.start_client(fails)
+                websocket, _ = await self.accept_subscription()
+
+                handled = {'timestamp': TIMESTAMP, 'id': 'handled'}
+                failed = {'timestamp': timestamp, 'id': 'fails'}
+
+                for params in [handled, failed]:
+                    await self.send(websocket, method='vulnerability-created', params=params)
+
+                websocket, positions = await self.accept_subscriptions(2)
+                self.assertEqual(positions['vulnerability-created'], position)
+
+                # Also after a restart, which skips the event that was handled
+                await self.stop_client()
+                self.output = ''
+                await self.start_client(works)
+                websocket, positions = await self.accept_subscriptions(2)
+                self.assertEqual(positions['vulnerability-created'], position)
+
+                for params in [handled, failed]:
+                    await self.send(websocket, method='vulnerability-created', params=params)
+
+                await self.wait_for_output('handling fails')
+                self.assertNotIn('handling handled', self.output)
+
+                await self.stop_client()
+                self.output = ''
+                os.remove(os.path.join(self.directory, '.replay_timestamp'))
+
     async def test_does_not_replay_a_handled_event_when_the_timestamp_cannot_be_stored(self):
         # A directory in the place of the file cannot be written to
         os.mkdir(os.path.join(self.directory, '.replay_timestamp'))
@@ -423,7 +459,8 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.start_client("raise Exception('failed')")
         websocket, first = await self.accept_subscription()
 
-        params = {'timestamp': '2026-01-02T03:04:05.678Z'}
+        # Later than the time the client starts at
+        params = {'timestamp': '2999-01-02T03:04:05.678Z'}
         await self.send(websocket, method='vulnerability-created', params=params)
         _, second = await self.accept_subscription()
 
