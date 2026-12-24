@@ -20,12 +20,9 @@ def notification(method, params):
     # method contains the event type e.g. vulnerability-created
     # params contains the event body e.g. JSON object with timestamp & vulnerability details
 
-signalled = False
 subscription_requests = {}
 
 def signal_handler(signum, frame):
-    global signalled
-    signalled = True
     sys.exit()
 
 async def main():
@@ -62,22 +59,37 @@ async def connect():
     # Uncomment the following if using self-signed certificates, with the path to your certificate
     #ssl_context = ssl.create_default_context(cafile='/path/to/certificate.pem')
 
-    async with websockets.connect(
-        uri, ping_interval=None, ping_timeout=None, ssl=ssl_context, additional_headers=headers
-    ) as websocket:
+    # Ends only when the subscription is refused or the client is told to stop, both with sys.exit()
+    while True:
+        try:
+            async with websockets.connect(
+                uri, ping_interval=None, ping_timeout=None, ssl=ssl_context, additional_headers=headers
+            ) as websocket:
+                await receive(websocket)
 
-        global heartbeat_task
-        heartbeat_task = asyncio.create_task(heartbeat(websocket))
+            print('Connection closed - reconnecting', file=sys.stderr)
+        except Exception as err:
+            print('Connection failed - reconnecting: {!r}'.format(err), file=sys.stderr)
 
+        await asyncio.sleep(1)
+
+async def receive(websocket):
+    global heartbeat_task
+    heartbeat_task = asyncio.create_task(heartbeat(websocket))
+
+    try:
         await subscribe(websocket)
 
-        try:
-            async for message in websocket:
-                await process(websocket, message)
-        except:
-            if not signalled:
-                await asyncio.sleep(1)
-                await connect()
+        async for message in websocket:
+            await process(websocket, message)
+    finally:
+        # These belong to this connection, not to the next one
+        heartbeat_task.cancel()
+
+        for request in subscription_requests.values():
+            request['timeout_task'].cancel()
+
+        subscription_requests.clear()
 
 async def process(websocket, message):
     # Only the parsing, as integration code can raise the same error
@@ -136,7 +148,7 @@ def load_replay_timestamp():
                 print('Loaded replay timestamp from storage: {}'.format(timestamp))
             else:
                 print('Invalid timestamp stored in ".replay_timestamp"')
-    except:
+    except Exception:
         if 'FROM' in os.environ:
             print('Loaded replay timestamp from environment: {}'.format(os.environ['FROM']))
             timestamp = os.environ['FROM']
@@ -184,14 +196,12 @@ async def failure(websocket, error, id):
     print('Subscription request {} failed - exiting'.format(id))
     print(error)
 
-    subscription_requests[id]['timeout_task'].cancel()
-    del subscription_requests[id]
-
-    await websocket.close()
+    # Closes the connection on the way out
+    sys.exit()
 
 async def subscription_request_timeout(websocket, request_id):
     await asyncio.sleep(5)
-    print('Subscription request {} timed out - exiting'.format(request_id))
+    print('Subscription request {} timed out - reconnecting'.format(request_id))
     del subscription_requests[request_id]
     await websocket.close()
 

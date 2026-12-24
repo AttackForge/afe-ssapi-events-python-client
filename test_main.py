@@ -48,11 +48,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.client = None
         self.output = ''
 
-        async def accept(websocket):
-            self.connections.put_nowait(websocket)
-            await websocket.wait_closed()
-
-        self.server = await serve(accept, '127.0.0.1', 0, ssl=self.ssl_context)
+        await self.start_server()
         port = self.server.sockets[0].getsockname()[1]
 
         # Not the environment of the shell, which can hold credentials for an integration
@@ -80,9 +76,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
     # The client goes first: it writes to the directory and reconnects while it runs
     async def asyncTearDown(self):
         await self.stop_client()
-
-        self.server.close()
-        await self.server.wait_closed()
+        await self.stop_server()
 
     async def test_exits_when_a_required_variable_is_missing(self):
         for name in ['HOSTNAME', 'EVENTS', 'X_SSAPI_KEY']:
@@ -122,7 +116,17 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         # Not wait_for() of this class, which fails when the client exits
         await asyncio.wait_for(self.client.wait(), TIMEOUT)
         await self.reader
+        self.assertEqual(self.client.returncode, 0)
         self.assertIn('Subscription request {} failed'.format(subscription['id']), self.output)
+
+    # Takes the 5 seconds that the client waits for a response
+    async def test_reconnects_when_the_subscription_gets_no_response(self):
+        await self.start_client()
+        websocket = await self.wait_for(self.connections.get())
+        subscription = await self.receive(websocket)
+
+        await self.accept_subscription()
+        self.assertIn('Subscription request {} timed out'.format(subscription['id']), self.output)
 
     async def test_answers_a_heartbeat(self):
         await self.start_client()
@@ -178,6 +182,48 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(subscription['params']['from'], timestamp)
 
+    async def test_reconnects_after_a_normal_close(self):
+        await self.start_client()
+
+        for code in [1000, 1001]:
+            websocket, _ = await self.accept_subscription()
+            await websocket.close(code=code)
+
+        await self.accept_subscription()
+
+    async def test_keeps_trying_while_the_server_is_unavailable(self):
+        port = self.server.sockets[0].getsockname()[1]
+        await self.stop_server()
+        await self.start_client()
+
+        # Before the first connection, then after one is lost
+        for _ in range(2):
+            self.output = ''
+            await self.wait_for_output('Connection failed', count=2)
+
+            await self.start_server(port)
+            await self.accept_subscription()
+            await self.stop_server()
+
+    @unittest.skipIf(sys.platform == 'win32', 'Windows ends the process without a signal')
+    async def test_exits_on_a_signal(self):
+        await self.start_client()
+        await self.accept_subscription()
+        await self.wait_for_output('Subscribed to the following events:')
+        await self.assert_exits_on_a_signal()
+
+        # While it waits to connect again
+        await self.stop_server()
+        await self.start_client()
+        await self.wait_for_output('Connection failed')
+        await self.assert_exits_on_a_signal()
+
+    async def assert_exits_on_a_signal(self):
+        self.client.terminate()
+        await asyncio.wait_for(self.client.wait(), TIMEOUT)
+        await self.reader
+        self.assertEqual(self.client.returncode, 0, self.output)
+
     async def test_replays_an_event_that_the_integration_code_failed_on(self):
         # The second is also what the client itself handles for a message that is not JSON
         for code in ["raise Exception('failed')", "json.loads('not json')"]:
@@ -202,6 +248,17 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         _, second = await self.accept_subscription()
 
         self.assertEqual(second['params']['from'], first['params']['from'])
+
+    async def start_server(self, port=0):
+        async def accept(websocket):
+            self.connections.put_nowait(websocket)
+            await websocket.wait_closed()
+
+        self.server = await serve(accept, '127.0.0.1', port, ssl=self.ssl_context)
+
+    async def stop_server(self):
+        self.server.close()
+        await self.server.wait_closed()
 
     # Integration code, when given, replaces notification() in a copy of the client
     async def start_client(self, integration=None):
@@ -259,9 +316,9 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             task.cancel()
             exited.cancel()
 
-    async def wait_for_output(self, text):
+    async def wait_for_output(self, text, count=1):
         async def poll():
-            while text not in self.output:
+            while self.output.count(text) < count:
                 await asyncio.sleep(0.01)
 
         await self.wait_for(poll())
