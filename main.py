@@ -55,8 +55,8 @@ SUBSCRIBE_TIMEOUT = 30
 # The server sends a heartbeat every 30 seconds
 HEARTBEAT_TIMEOUT = 30 + 1
 
-# How often to send the server a heartbeat reply while data keeps arriving. Its heartbeats wait behind that data, and
-# it closes a connection that has not replied by the time the next one is due.
+# How often to send the server a heartbeat reply from when data arrives until a heartbeat does. Its heartbeats wait
+# behind that data, and it closes a connection that has not replied by the time the next one is due.
 EARLY_REPLY_INTERVAL = 10
 
 # Errors that can pass: an internal error, a server error, and no access to any event. Others mean that the
@@ -114,8 +114,8 @@ class Connection:
 
         self.heartbeat_timeout = None
 
-        # When data first arrived after the last reply to a heartbeat, or when the last early reply was sent
-        self.data_since = None
+        # The timer for the next early reply, and the task that sends the last one
+        self.early_reply_timer = None
         self.early_reply = None
         self.retries = []
 
@@ -262,6 +262,7 @@ async def receive(connection):
         connection.websocket.on_data = None
         reconnect_timer.cancel()
         connection.heartbeat_timeout.cancel()
+        cancel_early_reply(connection)
 
         for request in connection.requests.values():
             request['timeout'].cancel()
@@ -282,7 +283,7 @@ async def process(connection, message):
         if 'method' in payload:
             if 'id' in payload:
                 if payload['method'] == 'heartbeat':
-                    connection.data_since = None
+                    cancel_early_reply(connection)
                     await connection.reply_to_heartbeat(payload['id'])
             else:
                 params = None
@@ -419,15 +420,28 @@ def notify(connection, method, params, event_hash, timestamp):
 # Any data shows that the server is there. A heartbeat cannot arrive during a large event, or before the events that
 # the server sent ahead of it, which can take longer than the timeout on a slow link.
 def data_arrived(connection):
-    now = asyncio.get_running_loop().time()
     restart_heartbeat_timeout(connection)
 
-    if connection.data_since is None:
-        connection.data_since = now
-    elif now - connection.data_since >= EARLY_REPLY_INTERVAL:
-        # The server takes a reply with any id. This one answers no heartbeat in particular.
-        connection.data_since = now
-        connection.early_reply = asyncio.create_task(connection.reply_to_heartbeat(None))
+    if connection.early_reply_timer is None:
+        schedule_early_reply(connection)
+
+# With a timer, as the rest of an event can take longer to arrive than the server waits for a reply
+def schedule_early_reply(connection):
+    connection.early_reply_timer = asyncio.get_running_loop().call_later(
+        EARLY_REPLY_INTERVAL, send_early_reply, connection
+    )
+
+def cancel_early_reply(connection):
+    if connection.early_reply_timer is not None:
+        connection.early_reply_timer.cancel()
+        connection.early_reply_timer = None
+
+def send_early_reply(connection):
+    cancel_early_reply(connection)
+    schedule_early_reply(connection)
+
+    # The server takes a reply with any id. This one answers no heartbeat in particular.
+    connection.early_reply = asyncio.create_task(connection.reply_to_heartbeat(None))
 
 def restart_heartbeat_timeout(connection, when=None):
     loop = asyncio.get_running_loop()

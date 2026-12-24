@@ -66,9 +66,9 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
   which nothing arrives, not counting the time `notification()` takes, the client drops the connection. Any
   data counts, also a part of a message, because a heartbeat waits behind the events that the server sent
   before it, and a large one can take longer than that on a slow link. The server closes a connection that has
-  not replied by the time its next heartbeat is due. So while data keeps arriving, the client also sends a reply
-  that no heartbeat asked for, with a null `id`, every 10 seconds. The server takes a reply with any `id`. The
-  library's own pings are turned off.
+  not replied by the time its next heartbeat is due. So from when data arrives until it has answered a
+  heartbeat, the client also sends a reply that no heartbeat asked for, with a null `id`, every 10 seconds. The
+  server takes a reply with any `id`. The library's own pings are turned off.
 - **Reconnect:** `connect()` loops, and prints to stderr why a connection ended or could not be made. Connecting
   can take 30 seconds. The wait before the next connection is 1 second, and doubles, up to 1 minute, with
   each connection in a row that fails or ends before every subscribe request is answered. After a `401`
