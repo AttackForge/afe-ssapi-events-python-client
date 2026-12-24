@@ -225,6 +225,14 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             'from': timestamp
         })
 
+    async def test_ignores_a_stored_line_that_was_cut_short(self):
+        with open(os.path.join(self.directory, '.replay_timestamp'), 'w') as f:
+            f.write('{0} vulnerability-created\n{0} vulnerability-updated\n{1}'.format(REPLAY_FROM, TIMESTAMP))
+
+        await self.start_client()
+        _, subscription = await self.accept_subscription()
+        self.assertEqual(subscription['params']['from'], REPLAY_FROM)
+
     async def test_replays_each_event_type_from_its_own_position(self):
         await self.start_client()
         websocket, _ = await self.accept_subscription()
