@@ -749,6 +749,22 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         for _ in range(5):
             self.assertIsNone((await self.receive(websocket))['id'])
 
+    async def test_replies_to_the_server_while_an_event_stalls(self):
+        await self.start_client(replace={'EARLY_REPLY_INTERVAL = 10': 'EARLY_REPLY_INTERVAL = 0.4'})
+        websocket, _ = await self.accept_subscription()
+
+        # The second part comes after 2 seconds
+        sending = asyncio.create_task(self.send_slowly(
+            websocket, 4, parts=2, method='vulnerability-created', params={'timestamp': TIMESTAMP}
+        ))
+
+        for _ in range(3):
+            self.assertIsNone((await self.receive(websocket))['id'])
+
+        self.assertNotIn('method:', self.output)
+        await sending
+        await self.wait_for_output('method: vulnerability-created')
+
     async def test_replies_to_the_server_while_many_events_arrive(self):
         await self.start_client(replace={'EARLY_REPLY_INTERVAL = 10': 'EARLY_REPLY_INTERVAL = 0.4'})
         websocket, _ = await self.accept_subscription()
