@@ -84,7 +84,9 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
   before that event until it is handled. When it is the first of its type, the position moves to ten
   minutes before it and stays there, but not to before `FROM` unless the event itself is earlier.
 - **Repeats:** a replay includes events already handled. The client skips those it remembers, which are the
-  last 1000 it handled of the type and any later than the position. It recognises them by a hash of the
+  last 1000 it handled of the type and any later than the position, or after a restart only the latter. So
+  when an event from long before the position fails, its replay can include handled events that the client
+  no longer remembers, and they are handled again. The client recognises an event by a hash of the
   method and the whole of `params`. A replayed event holds the fields the user has access to at that time,
   so after a change of access it does not match and is handled again. That is deliberate: matching on the
   timestamp and record ID instead could drop one of two changes to a record in the same millisecond.
