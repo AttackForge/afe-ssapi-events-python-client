@@ -149,6 +149,11 @@ async def receive(websocket):
 
         async for message in websocket:
             await process(websocket, message)
+
+            # A response can be behind events that take long to handle, so the wait for it starts again
+            for request_id, request in subscription_requests.items():
+                request['timeout_task'].cancel()
+                request['timeout_task'] = asyncio.create_task(subscription_request_timeout(websocket, request_id))
     finally:
         # These belong to this connection, not to the next one
         heartbeat_task.cancel()
@@ -365,6 +370,10 @@ async def send_subscription(websocket, events, position, exit_on_failure):
     await websocket.send(json.dumps(request))
 
 async def success(websocket, result, id):
+    # After the request has timed out, while the connection closes
+    if id not in subscription_requests:
+        return
+
     print('Subscribed to the following events:', result)
     subscription_requests[id]['timeout_task'].cancel()
     del subscription_requests[id]

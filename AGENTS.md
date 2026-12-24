@@ -46,10 +46,10 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
 
 - **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from` for each
   different replay position, with the event types that have it. If the server refuses a request, the
-  client closes the connection and exits, with code 0. If there is no response within 5 seconds, it
-  closes the connection and reconnects. While connected, it subscribes again every hour, because the
-  server stops sending an event type when access to it is lost, and does not start again by itself. A
-  refusal then is only printed.
+  client closes the connection and exits, with code 0. If there is no response within 5 seconds of
+  the request or of the last message handled since, it closes the connection and reconnects. While
+  connected, it subscribes again every hour, because the server stops sending an event type when access to
+  it is lost, and does not start again by itself. A refusal then is only printed.
 - **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
   seconds without one, the client closes the connection. The library's own pings are turned off.
