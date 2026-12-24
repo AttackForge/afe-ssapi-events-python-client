@@ -278,6 +278,15 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.wait_for_output('method: vulnerability-created\n')
         await self.wait_for_output(json.dumps(params, indent=2))
 
+    async def test_handles_an_event_larger_than_1_mib(self):
+        await self.start_client("print('handled', len(params['text']))")
+        websocket, _ = await self.accept_subscription()
+
+        size = 2 * 1024 * 1024
+        await self.send(websocket, method='vulnerability-created', params={'timestamp': TIMESTAMP, 'text': 'a' * size})
+        await self.wait_for_output('handled {}\n'.format(size))
+        self.assertTrue(self.connections.empty())
+
     async def test_continues_after_a_message_that_is_not_json(self):
         await self.start_client()
         websocket, _ = await self.accept_subscription()

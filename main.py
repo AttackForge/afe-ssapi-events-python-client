@@ -55,6 +55,10 @@ TEMPORARY_ERRORS = [-32603, -32000, -32001]
 # Subscribing again on the same connection would not end a replay under way, whose events would arrive twice.
 RECONNECT_INTERVAL = 60 * 60
 
+# The largest message to accept, in bytes. The default of the library is 1 MiB. A larger event would close the
+# connection each time it is replayed, and so block every event after it.
+MAX_MESSAGE_SIZE = 100 * 1024 * 1024
+
 # The wait before trying again. It doubles with each failure in a row, up to the maximum.
 RETRY_DELAY = 1
 MAX_RETRY_DELAY = 60
@@ -168,7 +172,7 @@ async def connect():
         try:
             async with websockets.connect(
                 uri, open_timeout=CONNECT_TIMEOUT, ping_interval=None, ping_timeout=None, ssl=ssl_context,
-                additional_headers=headers
+                additional_headers=headers, max_size=MAX_MESSAGE_SIZE
             ) as websocket:
                 connection = Connection(websocket)
                 await receive(connection)
