@@ -21,8 +21,9 @@ with `wss://`, so the tests create a throwaway certificate with `openssl`, which
 and point `SSL_CERT_FILE` at it.
 
 The tests send made-up events to the real `notification()`, so in a copy with integration code they
-run that code too. The client gets only the environment variables the tests set, not those of the
-shell. The event test relies on `notification()` printing the event.
+run that code too. The client gets the environment variables the tests set, not those of the shell,
+except the few that Python itself can need: `SYSTEMROOT`, `LD_LIBRARY_PATH` and `PYTHONPATH`. The
+event test relies on `notification()` printing the event.
 
 The 5 second subscription timeout and the 31 second heartbeat timeout are not tested. Nor are the
 cases in which the client exits instead of reconnecting.

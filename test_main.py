@@ -66,6 +66,11 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             'FROM': FROM
         }
 
+        # Python itself can need these to start, use sockets or find websockets
+        for name in ['SYSTEMROOT', 'LD_LIBRARY_PATH', 'PYTHONPATH']:
+            if name in os.environ:
+                self.env[name] = os.environ[name]
+
     # The client goes first: it writes to the directory and reconnects while it runs
     async def asyncTearDown(self):
         if self.client is not None:
