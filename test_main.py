@@ -737,6 +737,18 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(replies.count(None), 2)
         self.assertLessEqual(replies.count(None), 4)
 
+    # Otherwise the replies can be twice as far apart as the parts, and too late for the server
+    async def test_replies_to_each_part_of_an_event_that_arrives_after_the_interval(self):
+        await self.start_client(replace={'EARLY_REPLY_INTERVAL = 10': 'EARLY_REPLY_INTERVAL = 0.4'})
+        websocket, _ = await self.accept_subscription()
+
+        await self.send_slowly(websocket, 3, parts=6, method='vulnerability-created', params={'timestamp': TIMESTAMP})
+        await self.wait_for_output('method: vulnerability-created')
+
+        # One for each part after the first
+        for _ in range(5):
+            self.assertIsNone((await self.receive(websocket))['id'])
+
     async def test_replies_to_the_server_while_many_events_arrive(self):
         await self.start_client(replace={'EARLY_REPLY_INTERVAL = 10': 'EARLY_REPLY_INTERVAL = 0.4'})
         websocket, _ = await self.accept_subscription()
@@ -1304,10 +1316,9 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await websocket.send(json.dumps({'jsonrpc': '2.0', **message}))
 
     # In parts, over a number of seconds, as on a slow link
-    async def send_slowly(self, websocket, seconds, **message):
+    async def send_slowly(self, websocket, seconds, parts=15, **message):
         data = json.dumps({'jsonrpc': '2.0', **message}).encode()
         frame = Frame(Opcode.TEXT, data).serialize(mask=False)
-        parts = 15
         size = -(-len(frame) // parts)
 
         for start in range(0, len(frame), size):
