@@ -143,6 +143,12 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
 
         await self.wait_for_output('Subscribed to the following events:')
 
+    async def test_subscribes_once_to_an_event_type_that_is_repeated(self):
+        self.env['EVENTS'] = 'created, updated,, created'
+        await self.start_client()
+        _, subscription = await self.accept_subscription()
+        self.assertEqual(subscription['params']['events'], ['created', 'updated'])
+
     async def test_exits_when_the_subscription_request_is_wrong(self):
         await self.start_client()
         websocket = await self.wait_for(self.connections.get())
