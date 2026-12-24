@@ -148,8 +148,13 @@ can arrive before the event that created the record. Raise an exception for such
 failure on, the client asks for the events of another type first each time it reconnects, until the update
 succeeds.
 
-Make sure that your code can handle an event twice. That happens when the client stops while your code is
-running, or when your access to some of the fields of an event changes before it is sent again.
+Make sure that your code can handle an event twice. That happens:
+
+- when the client stops while your code is running
+- when your access to some of the fields of an event changes before it is sent again
+- when your code fails on an event that arrives more than ten minutes late. The client then receives every
+  later event of that type again, and may not remember all of those that your code has handled. It remembers
+  at least the last 1000 of each type, but after a restart only those of about the last ten minutes.
 
 To receive events from an earlier time, stop the client, delete `.replay_timestamp`, and start the
 client with the environment variable `FROM` set to that time e.g. `FROM="2026-01-01T00:00:00.000Z"`.
