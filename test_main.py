@@ -252,6 +252,22 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.send(websocket, method='heartbeat', id='heartbeat-1')
         self.assertEqual((await self.receive(websocket))['id'], 'heartbeat-1')
 
+    async def test_keeps_the_last_timestamp_after_one_that_is_not_a_string(self):
+        await self.start_client()
+        websocket, _ = await self.accept_subscription()
+
+        timestamp = '2026-01-02T03:04:05.678Z'
+        for value in [timestamp, None, 1]:
+            await self.send(websocket, method='vulnerability-created', params={'timestamp': value})
+
+        # Still the same connection
+        await self.send(websocket, method='heartbeat', id='heartbeat-1')
+        self.assertEqual((await self.receive(websocket))['id'], 'heartbeat-1')
+
+        await websocket.close(code=1011)
+        _, subscription = await self.accept_subscription()
+        self.assertEqual(subscription['params']['from'], timestamp)
+
     async def test_replays_an_event_that_the_integration_code_failed_on(self):
         # The second is also what the client itself handles for a message that is not JSON
         for code in ["raise Exception('failed')", "json.loads('not json')"]:
