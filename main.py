@@ -682,7 +682,8 @@ def subscribe_timed_out(connection, request_id):
     connection.tasks.append(asyncio.create_task(wait_for_ping(connection, request_id)))
 
 # The answer waits behind the events that the server sent before it, which can take longer than the timeout on a
-# slow link. The reply to a ping sent now waits behind the answer, if there is one.
+# slow link. The reply to a ping sent now waits behind the answer, if there is one. It has no time limit, as every
+# WebSocket server has to reply to a ping. For one that does not, the hourly reconnect ends the wait.
 async def wait_for_ping(connection, request_id):
     try:
         await (await connection.websocket.ping())
