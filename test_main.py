@@ -551,6 +551,25 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.accept_subscription()
         self.assertIn('No heartbeat', self.output)
 
+    async def test_does_not_count_the_time_that_events_take_towards_a_heartbeat(self):
+        await self.start_client("import time; print('started'); time.sleep(0.8)", replace={
+            'HEARTBEAT_TIMEOUT = 30 + 1': 'HEARTBEAT_TIMEOUT = 1'
+        })
+        websocket, requests = await self.receive_subscriptions(1)
+
+        # The client handles these together, once the subscription is answered
+        for id in range(3):
+            params = {'timestamp': TIMESTAMP, 'id': id}
+            await self.send(websocket, method='vulnerability-created', params=params)
+
+        await self.answer(websocket, requests[0])
+
+        # The heartbeat comes while the client is blocked
+        await self.wait_for_output('started')
+        await self.answer_heartbeat(websocket)
+        self.assertEqual(self.output.count('started'), 3)
+        self.assertNotIn('No heartbeat', self.output)
+
     async def test_waits_long_after_the_api_key_is_rejected(self):
         self.reject_with = 401
         await self.start_client()

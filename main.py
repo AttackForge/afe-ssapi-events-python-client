@@ -362,22 +362,31 @@ def notify(connection, method, params, event_hash, timestamp):
         ):
             del failures[key]
 
-    # An answer cannot be received while the integration code blocks the client, so that time does not count
+    # Nothing can be received while the integration code blocks the client, so that time does not count
+    blocked = loop.time() - started
+
     for request_id, request in connection.requests.items():
         request['timeout'].cancel()
         request['timeout'] = loop.call_at(
-            request['timeout'].when() + loop.time() - started, subscribe_timed_out, connection, request_id
+            request['timeout'].when() + blocked, subscribe_timed_out, connection, request_id
         )
+
+    # Not once it has passed, as the connection is then dropped already
+    if connection.heartbeat_timeout.when() > started:
+        restart_heartbeat_timeout(connection, connection.heartbeat_timeout.when() + blocked)
 
     return True
 
-def restart_heartbeat_timeout(connection):
+def restart_heartbeat_timeout(connection, when=None):
+    loop = asyncio.get_running_loop()
+
     if connection.heartbeat_timeout is not None:
         connection.heartbeat_timeout.cancel()
 
-    connection.heartbeat_timeout = asyncio.get_running_loop().call_later(
-        HEARTBEAT_TIMEOUT, connection.drop, 'No heartbeat from the server'
-    )
+    if when is None:
+        when = loop.time() + HEARTBEAT_TIMEOUT
+
+    connection.heartbeat_timeout = loop.call_at(when, connection.drop, 'No heartbeat from the server')
 
 def event_types():
     events = [event.strip() for event in os.environ['EVENTS'].split(',')]
