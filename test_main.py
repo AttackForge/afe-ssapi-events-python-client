@@ -313,7 +313,8 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.start_client()
         websocket, _ = await self.accept_subscription()
 
-        for timestamp in [TIMESTAMP, '2026-01-02T03:14:05.678Z']:
+        # The last makes the file shorter, as it leaves only itself to replay
+        for timestamp in ['2026-01-02T03:00:00.000Z', TIMESTAMP, '2026-01-02T03:14:05.678Z']:
             await self.send(websocket, method='vulnerability-created', params={'timestamp': timestamp})
 
         # An answer to a heartbeat follows the storing of the events
@@ -572,6 +573,23 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         _, subscription = await self.accept_subscription()
 
         self.assertEqual(subscription['params']['from'], REPLAY_FROM)
+
+    @unittest.skipIf(sys.platform == 'win32', 'Windows has no limit on the size of a file')
+    async def test_keeps_the_stored_timestamps_when_a_write_fails(self):
+        path = os.path.join(self.directory, '.replay_timestamp')
+        stored = '{0} vulnerability-created\n{0} vulnerability-updated\n'.format(FROM)
+        with open(path, 'w') as f:
+            f.write(stored)
+
+        # Fails each write to a file from then on, as a full disk does
+        await self.start_client('import resource; resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))')
+        websocket, _ = await self.accept_subscription()
+
+        await self.send(websocket, method='vulnerability-created', params={'timestamp': TIMESTAMP})
+        await self.wait_for_output('Could not store the replay timestamp')
+
+        with open(path) as f:
+            self.assertEqual(f.read(), stored)
 
     async def test_replays_a_first_event_that_failed_when_there_is_no_from(self):
         del self.env['FROM']
