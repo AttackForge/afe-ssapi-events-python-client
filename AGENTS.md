@@ -58,7 +58,8 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
   directory, and is sent as `from` on the next subscribe. It is stored after `notification()` returns,
   so an event whose handler fails, or is interrupted, is replayed. It is also kept in memory, which
   reconnects use, so a file that cannot be written matters only once the client is restarted. With
-  neither a stored timestamp nor `FROM`, the client stores the current time when it first subscribes.
+  neither a stored timestamp nor `FROM`, the client starts from the current time, and stores
+  that once the subscription succeeds.
 
 ## Conventions
 

@@ -138,7 +138,9 @@ async def heartbeat(websocket):
     await websocket.close()
 
 def load_replay_timestamp():
-    # Set once this run has stored one, even if writing the file failed
+    global replay_timestamp
+
+    # Set once this run has handled an event, or has started from the current time
     if replay_timestamp is not None:
         return replay_timestamp
 
@@ -162,8 +164,8 @@ def load_replay_timestamp():
         now = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
         timestamp = now.replace('+00:00', 'Z')
 
-        # So that the next subscription does not start later, before any event is handled
-        store_replay_timestamp(timestamp)
+        # So that a reconnect does not start later. success() stores it, for a restart.
+        replay_timestamp = timestamp
 
     return timestamp
 
@@ -203,6 +205,10 @@ async def success(websocket, result, id):
     print('Subscribed to the following events:', result)
     subscription_requests[id]['timeout_task'].cancel()
     del subscription_requests[id]
+
+    # Not before, as a file left by a refused subscription would override FROM on the next run
+    if replay_timestamp is not None:
+        store_replay_timestamp(replay_timestamp)
 
 async def failure(websocket, error, id):
     if id not in subscription_requests:

@@ -274,6 +274,25 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(second['params']['from'], first['params']['from'])
 
+        # Also after a restart
+        await self.stop_client()
+        await self.start_client()
+        _, third = await self.accept_subscription()
+        self.assertEqual(third['params']['from'], first['params']['from'])
+
+    async def test_uses_from_after_a_run_that_was_refused(self):
+        del self.env['FROM']
+        await self.start_client()
+        websocket = await self.wait_for(self.connections.get())
+        subscription = await self.receive(websocket)
+        await self.send(websocket, id=subscription['id'], error={'code': -32000, 'message': 'refused'})
+        await asyncio.wait_for(self.client.wait(), TIMEOUT)
+
+        self.env['FROM'] = FROM
+        await self.start_client()
+        _, subscription = await self.accept_subscription()
+        self.assertEqual(subscription['params']['from'], FROM)
+
     async def start_server(self, port=0):
         async def accept(websocket):
             self.connections.put_nowait(websocket)
