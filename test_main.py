@@ -256,32 +256,37 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         websocket, requests = await self.receive_subscriptions(2)
         await self.answer(websocket, requests[0])
         await self.refuse(websocket, requests[1], -32000)
-        request = await self.receive(websocket)
 
-        await self.send_slowly(websocket, 2, method='vulnerability-created', params={
-            'timestamp': TIMESTAMP, 'text': 'x' * 30000
-        })
+        # On its way before the client sends the request again
+        sending = asyncio.create_task(self.send_slowly(
+            websocket, 2, method='vulnerability-created', params={'timestamp': TIMESTAMP}
+        ))
+        request = await self.receive(websocket)
+        await sending
         await self.answer(websocket, request)
         await self.wait_for_output('Subscribed to the following events:', count=2)
         self.assertIn('method: vulnerability-created', self.output)
         self.assertNotIn('timed out', self.output)
         self.assertTrue(self.connections.empty())
 
-    async def test_reconnects_when_only_heartbeats_arrive_instead_of_a_response(self):
+    async def test_reconnects_when_only_other_messages_arrive_instead_of_a_response(self):
         await self.start_client(replace={'SUBSCRIBE_TIMEOUT = 30': 'SUBSCRIBE_TIMEOUT = 0.6'})
         websocket, _ = await self.receive_subscriptions(1)
 
-        async def send_heartbeats():
+        async def send_messages():
             while True:
                 await self.send(websocket, method='heartbeat', id='heartbeat-1')
+                await self.send(websocket, method='vulnerability-created', params={
+                    'timestamp': TIMESTAMP, 'text': os.urandom(2000).hex()
+                })
                 await asyncio.sleep(0.1)
 
-        heartbeats = asyncio.create_task(send_heartbeats())
+        messages = asyncio.create_task(send_messages())
         await self.wait_for_output('timed out')
 
         # They went on until the client dropped the connection
         with self.assertRaises(ConnectionClosed):
-            await self.wait_for(heartbeats)
+            await self.wait_for(messages)
 
     async def test_continues_after_a_response_to_an_unknown_request(self):
         await self.start_client()
@@ -1406,15 +1411,25 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
     async def send(self, websocket, **message):
         await websocket.send(json.dumps({'jsonrpc': '2.0', **message}))
 
-    # In parts, over a number of seconds, as on a slow link
+    # In parts, over a number of seconds, as on a slow link. What the server sends in the meantime, such as the answer
+    # to a ping, goes after it.
     async def send_slowly(self, websocket, seconds, parts=15, **message):
         data = json.dumps({'jsonrpc': '2.0', **message}).encode()
         frame = Frame(Opcode.TEXT, data).serialize(mask=False)
         size = -(-len(frame) // parts)
+        write = websocket.transport.write
+        waiting = []
+        websocket.transport.write = waiting.append
 
-        for start in range(0, len(frame), size):
-            websocket.transport.write(frame[start:start + size])
-            await asyncio.sleep(seconds / parts)
+        try:
+            for start in range(0, len(frame), size):
+                write(frame[start:start + size])
+                await asyncio.sleep(seconds / parts)
+        finally:
+            websocket.transport.write = write
+
+            for data in waiting:
+                write(data)
 
 if __name__ == '__main__':
     unittest.main()

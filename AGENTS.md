@@ -50,9 +50,9 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
   is answered. A request refused with `-32603`, `-32000` or `-32001` counts as answered, and is sent again
   on the same connection, after 1 second and then twice as long after each further refusal, up to 1
   minute. Any other error means that the request itself is wrong, so the client exits with code 1.
-  Without an answer in 30 seconds, not counting the time `notification()` takes, it drops the connection. If at
-  least 1 KiB arrived in that time, it waits another 30 seconds, and so on, because the answer waits behind the
-  events that the server sent before it. Heartbeats alone stay below that.
+  The answer waits behind the events that the server sent before it, so the client sends a ping after each
+  request, whose reply waits behind them too. Without an answer in 30 seconds after that reply, not counting the
+  time `notification()` takes, it drops the connection.
 - **Order:** the server sends the replay of the first request by itself, then those of the others merged in
   the order of their timestamps. So events keep their order within a type, but not always between types
   with different positions. The type of an event that failed twice gets a request of its own at the end
@@ -70,7 +70,7 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
   before it, and a large one can take longer than that on a slow link. The server closes a connection that has
   not replied by the time its next heartbeat is due. The client cannot see that a
   heartbeat is waiting, so 10 seconds after each reply it sends another one that no heartbeat asked for, with a
-  null `id`. The server takes a reply with any `id`. The library's own pings are turned off.
+  null `id`. The server takes a reply with any `id`. The pings that the library sends by itself are turned off.
 - **Reconnect:** `connect()` loops, and prints to stderr why a connection ended or could not be made. Connecting
   can take 30 seconds. The wait before the next connection is 1 second, and doubles, up to 1 minute, with
   each connection in a row that fails or ends before every subscribe request is answered. After a `401`
