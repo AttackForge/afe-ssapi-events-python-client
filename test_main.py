@@ -65,7 +65,9 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             'X_SSAPI_KEY': API_KEY,
             'FROM': FROM,
             # Lets the client find websockets wherever the tests found it
-            'PYTHONPATH': os.pathsep.join(os.path.abspath(path) for path in sys.path)
+            'PYTHONPATH': os.pathsep.join(os.path.abspath(path) for path in sys.path),
+            # Without it, websockets uses the system proxy on macOS and Windows
+            'NO_PROXY': 'localhost'
         }
 
         # Python itself can need these to start or to use sockets.
