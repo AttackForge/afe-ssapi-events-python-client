@@ -765,6 +765,20 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await sending
         await self.wait_for_output('method: vulnerability-created')
 
+    async def test_replies_to_the_server_between_slow_events(self):
+        await self.start_client("import time; print('started'); time.sleep(0.5)", replace={
+            'EARLY_REPLY_INTERVAL = 10': 'EARLY_REPLY_INTERVAL = 0.4'
+        })
+        websocket, _ = await self.accept_subscription()
+
+        # These have all arrived before the client has handled the first one
+        for id in range(5):
+            await self.send(websocket, method='vulnerability-created', params={'timestamp': TIMESTAMP, 'id': id})
+
+        self.assertIsNone((await self.receive(websocket))['id'])
+        self.assertLess(self.output.count('started'), 4)
+        await self.wait_for_output('started', count=5)
+
     async def test_replies_to_the_server_while_many_events_arrive(self):
         await self.start_client(replace={'EARLY_REPLY_INTERVAL = 10': 'EARLY_REPLY_INTERVAL = 0.4'})
         websocket, _ = await self.accept_subscription()

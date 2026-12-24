@@ -253,6 +253,13 @@ async def receive(connection):
 
         while True:
             await process(connection, await connection.websocket.recv())
+
+            # The timer cannot run between messages that have already arrived, and integration code can be slow
+            timer = connection.early_reply_timer
+
+            if timer is not None and timer.when() <= asyncio.get_running_loop().time():
+                send_early_reply(connection)
+                await connection.early_reply
     except websockets.ConnectionClosed:
         # No answer can come any more
         handle_waiting_events(connection)
