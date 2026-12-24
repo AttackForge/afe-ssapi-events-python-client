@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from websockets.asyncio.server import serve
 
 # Runs main.py as a child process against a local mock of the Events API.
@@ -590,6 +590,16 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
 
         with open(path) as f:
             self.assertEqual(f.read(), stored)
+
+    async def test_starts_ten_minutes_earlier_when_there_is_no_from(self):
+        del self.env['FROM']
+        await self.start_client()
+        _, subscription = await self.accept_subscription()
+
+        start = datetime.fromisoformat(subscription['params']['from'].replace('Z', '+00:00'))
+        age = datetime.now(timezone.utc) - start
+        self.assertGreaterEqual(age, timedelta(minutes=10))
+        self.assertLess(age, timedelta(minutes=11))
 
     async def test_replays_a_first_event_that_failed_when_there_is_no_from(self):
         del self.env['FROM']
