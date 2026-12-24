@@ -310,6 +310,19 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         _, subscription = await self.accept_subscription()
         self.assertEqual(subscription['params']['from'], REPLAY_FROM)
 
+    async def test_ignores_a_stored_handled_event_that_was_cut_short(self):
+        self.store((REPLAY_FROM, 'vulnerability-created'), (REPLAY_FROM, 'vulnerability-updated'),
+            (TIMESTAMP, 'first-hash', 'vulnerability-created'), (TIMESTAMP, 'second-ha'))
+
+        await self.start_client()
+        _, subscription = await self.accept_subscription()
+        self.assertEqual(subscription['params']['from'], REPLAY_FROM)
+
+        # Without its event type, the line looks like a position
+        await self.wait_for_output('Subscribed to')
+        self.assertIn('{} vulnerability-updated\n'.format(REPLAY_FROM), self.output)
+        self.assertNotIn('second-ha', self.output)
+
     async def test_replays_each_event_type_from_its_own_position(self):
         await self.start_client()
         websocket, _ = await self.accept_subscription()
