@@ -321,7 +321,9 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_ignores_a_stored_handled_event_that_was_cut_short(self):
         self.store((REPLAY_FROM, 'vulnerability-created'), (REPLAY_FROM, 'vulnerability-updated'),
-            (TIMESTAMP, 'first-hash', 'vulnerability-created'), (TIMESTAMP, 'second-ha'))
+            (TIMESTAMP, 'first-hash', 'vulnerability-created'))
+        with open(self.path, 'a') as f:
+            f.write('{} second-ha'.format(TIMESTAMP))
 
         await self.start_client()
         _, subscription = await self.accept_subscription()
@@ -434,7 +436,8 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(handled, ['1', '2', '3', '1'])
 
     async def test_does_not_store_the_handled_events_that_are_not_replayed(self):
-        await self.start_client()
+        # The file is written again for each event when no lines can be added to it
+        await self.start_client(replace={'max(MIN_ADDED_LINES, len(lines))': '0'})
         websocket, _ = await self.accept_subscription()
 
         # The last makes the file shorter, as it leaves only itself to replay
@@ -450,6 +453,68 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([line[0] for line in lines if len(line) == 2], [TIMESTAMP, FROM])
         self.assertEqual([line[0] for line in lines if len(line) == 3], ['2026-01-02T03:14:05.678Z'])
+
+    async def test_adds_to_the_stored_file_and_resumes_from_it(self):
+        await self.start_client()
+        websocket, _ = await self.accept_subscription()
+        events = [{'timestamp': '2026-01-02T03:0{}:00.000Z'.format(i), 'id': 'event-{}'.format(i)} for i in range(5)]
+        stored = ''
+
+        for params in events:
+            await self.send(websocket, method='vulnerability-created', params=params)
+            await self.answer_heartbeat(websocket)
+
+            with open(self.path) as f:
+                previous, stored = stored, f.read()
+
+            self.assertTrue(stored.startswith(previous))
+            self.assertGreater(len(stored), len(previous))
+
+        await self.stop_client()
+        await self.start_client()
+        websocket, positions = await self.accept_subscriptions(2)
+        self.assertEqual(positions, {
+            'vulnerability-created': '2026-01-02T02:54:00.000Z', 'vulnerability-updated': FROM
+        })
+
+        for params in [*events, {'timestamp': TIMESTAMP, 'id': 'last'}]:
+            await self.send(websocket, method='vulnerability-created', params=params)
+
+        await self.wait_for_output('"last"')
+        self.assertEqual(self.output.count('method:'), 6)
+
+    async def test_writes_the_stored_file_again_once_it_has_grown(self):
+        await self.start_client(replace={'MIN_ADDED_LINES = 1000': 'MIN_ADDED_LINES = 10'})
+        websocket, _ = await self.accept_subscription()
+
+        # So far apart that a replay includes only the last
+        for i in range(60):
+            timestamp = '2026-01-02T{:02}:{:02}:00.000Z'.format(i // 3, i % 3 * 20)
+            await self.send(websocket, method='vulnerability-created', params={'timestamp': timestamp})
+
+        await self.answer_heartbeat(websocket)
+        with open(self.path) as f:
+            lines = f.read().splitlines()
+
+        # Two positions and a handled event, and the lines added since
+        self.assertLessEqual(len(lines), 3 + 10)
+        positions = [line.split() for line in lines if len(line.split()) == 2]
+        self.assertEqual(dict((event, position) for position, event in positions), {
+            'vulnerability-created': '2026-01-02T19:30:00.000Z', 'vulnerability-updated': FROM
+        })
+
+    async def test_writes_the_whole_file_when_it_was_removed(self):
+        await self.start_client()
+        websocket, _ = await self.accept_subscription()
+
+        for timestamp in ['2026-01-02T03:00:00.000Z', TIMESTAMP]:
+            await self.send(websocket, method='vulnerability-created', params={'timestamp': timestamp})
+            await self.answer_heartbeat(websocket)
+
+            with open(self.path) as f:
+                self.assertIn('{} vulnerability-updated\n'.format(FROM), f.read())
+
+            os.remove(self.path)
 
     async def test_does_not_store_again_after_an_event_that_it_skips(self):
         await self.start_client()
@@ -1159,7 +1224,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
     # Each line of the stored file, as its fields
     def store(self, *lines):
         with open(self.path, 'w') as f:
-            f.write('\n'.join(' '.join(line) for line in lines))
+            f.write(''.join(' '.join(line) + '\n' for line in lines))
 
     def fail_for(self, *ids):
         with open(os.path.join(self.directory, 'failing'), 'w') as f:
