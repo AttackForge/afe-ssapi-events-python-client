@@ -12,6 +12,7 @@ import unittest
 
 from datetime import datetime, timedelta, timezone
 from websockets.asyncio.server import serve
+from websockets.frames import Frame, Opcode
 
 # Runs main.py as a child process against a local mock of the Events API.
 # The made-up events reach notification(), so any integration code there runs on them.
@@ -706,6 +707,46 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.output.count('started'), 3)
         self.assertNotIn('No heartbeat', self.output)
 
+    async def test_handles_an_event_that_takes_longer_than_the_heartbeat_timeout_to_arrive(self):
+        await self.start_client(replace={'HEARTBEAT_TIMEOUT = 30 + 1': 'HEARTBEAT_TIMEOUT = 0.6'})
+        websocket, _ = await self.accept_subscription()
+
+        await self.send_slowly(websocket, 1.5, method='vulnerability-created', params={'timestamp': TIMESTAMP})
+        await self.wait_for_output('method: vulnerability-created')
+        self.assertNotIn('No heartbeat', self.output)
+        self.assertTrue(self.connections.empty())
+
+        # Nothing more arrives
+        await self.wait_for_output('No heartbeat')
+
+    # The server closes a connection without a reply for too long, and its heartbeat waits behind the event
+    async def test_replies_to_the_server_while_an_event_arrives(self):
+        await self.start_client(replace={'EARLY_REPLY_INTERVAL = 10': 'EARLY_REPLY_INTERVAL = 0.4'})
+        websocket, _ = await self.accept_subscription()
+
+        await self.send_slowly(websocket, 1.5, method='vulnerability-created', params={'timestamp': TIMESTAMP})
+        await self.wait_for_output('method: vulnerability-created')
+        await self.send(websocket, method='heartbeat', id='heartbeat-1')
+        replies = []
+
+        while 'heartbeat-1' not in replies:
+            reply = await self.receive(websocket)
+            self.assertIsNotNone(datetime.fromisoformat(reply['result']).tzinfo)
+            replies.append(reply['id'])
+
+        self.assertGreaterEqual(replies.count(None), 2)
+        self.assertLessEqual(replies.count(None), 4)
+
+    async def test_replies_to_the_server_while_many_events_arrive(self):
+        await self.start_client(replace={'EARLY_REPLY_INTERVAL = 10': 'EARLY_REPLY_INTERVAL = 0.4'})
+        websocket, _ = await self.accept_subscription()
+
+        for id in range(10):
+            await self.send(websocket, method='vulnerability-created', params={'timestamp': TIMESTAMP, 'id': id})
+            await asyncio.sleep(0.1)
+
+        self.assertIsNone((await self.receive(websocket))['id'])
+
     async def test_waits_long_after_the_api_key_is_rejected(self):
         self.reject_with = 401
         await self.start_client()
@@ -1261,6 +1302,17 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
 
     async def send(self, websocket, **message):
         await websocket.send(json.dumps({'jsonrpc': '2.0', **message}))
+
+    # In parts, over a number of seconds, as on a slow link
+    async def send_slowly(self, websocket, seconds, **message):
+        data = json.dumps({'jsonrpc': '2.0', **message}).encode()
+        frame = Frame(Opcode.TEXT, data).serialize(mask=False)
+        parts = 15
+        size = -(-len(frame) // parts)
+
+        for start in range(0, len(frame), size):
+            websocket.transport.write(frame[start:start + size])
+            await asyncio.sleep(seconds / parts)
 
 if __name__ == '__main__':
     unittest.main()
