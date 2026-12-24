@@ -119,6 +119,16 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.returncode, 0)
         self.assertIn('Subscription request {} failed'.format(subscription['id']), self.output)
 
+    async def test_continues_after_an_error_that_is_not_about_the_subscription(self):
+        await self.start_client()
+        websocket, _ = await self.accept_subscription()
+
+        await self.send(websocket, id=None, error={'code': -32603, 'message': 'internal error'})
+        await self.wait_for_output('internal error')
+
+        await self.send(websocket, method='heartbeat', id='heartbeat-1')
+        self.assertEqual((await self.receive(websocket))['id'], 'heartbeat-1')
+
     # Takes the 5 seconds that the client waits for a response
     async def test_reconnects_when_the_subscription_gets_no_response(self):
         await self.start_client()
