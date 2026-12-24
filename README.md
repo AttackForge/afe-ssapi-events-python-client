@@ -112,7 +112,9 @@ are subscribed to separately. The client also reconnects every hour, so that eve
 access to them was removed and then restored.
 
 If the connection is lost or cannot be made, the client prints the reason and tries again. It waits 1 second
-at first, and longer each time, up to 1 minute. If your API key is rejected, it waits 5 minutes.
+at first, and longer each time, up to 1 minute. If your API key is rejected (status 401), it waits 5 minutes.
+The key is then missing or wrong, or the account of its owner has expired or is inactive. Older versions of
+AttackForge also answer 401 when they could not read the key.
 
 If your subscription is refused because of a temporary error, or because you have no access to any event
 (code `-32001`), the client tries again in the same way. It receives events once your access is given or
@@ -170,3 +172,6 @@ client with the environment variable `FROM` set to that time e.g. `FROM="2026-01
 client has subscribed without `FROM` or has handled an event. A type that you add later is not, so it
 starts from `FROM`, or from ten minutes before the client starts. One that you remove and add back still
 is, so it continues from its old position.
+
+AttackForge keeps events for three weeks. Older ones are not received, whatever the value of `FROM` or the
+position in `.replay_timestamp`.
