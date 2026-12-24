@@ -216,7 +216,8 @@ def handle_event(method, params):
 
         notification(method, params)
 
-    # Only once the event is handled, so that one that fails is replayed
+    # Only once the event is handled, so that one that fails is replayed. This does not pass events still to be
+    # replayed, because the server sends a replay oldest first and holds back new events until it ends.
     if timestamp is not None:
         # Never before where it was, because the events before that can be forgotten
         start = timestamp - REPLAY_OVERLAP
