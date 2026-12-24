@@ -160,6 +160,9 @@ Make sure that your code can handle an event twice. That happens:
 - when your code fails on an event that arrives more than ten minutes late. The client then receives every
   later event of that type again, and may not remember all of those that your code has handled. It remembers
   at least the last 1000 of each type, but after a restart only those of about the last ten minutes.
+- after you upgrade from a version that stored only one timestamp in `.replay_timestamp`, when the first event
+  of a type arrives late. The client does not know which events the earlier version handled, so your code
+  can receive again those from ten minutes before that event onwards.
 
 To receive events from an earlier time, stop the client, delete `.replay_timestamp`, and start the
 client with the environment variable `FROM` set to that time e.g. `FROM="2026-01-01T00:00:00.000Z"`.
