@@ -114,7 +114,7 @@ class Connection:
 
         self.heartbeat_timeout = None
 
-        # When data first arrived after the last heartbeat reply
+        # When data first arrived after the last reply to a heartbeat, or when the last early reply was sent
         self.data_since = None
         self.early_reply = None
         self.retries = []
@@ -126,8 +126,6 @@ class Connection:
         self.websocket.transport.abort()
 
     async def reply_to_heartbeat(self, id):
-        self.data_since = None
-
         await self.send({
             'jsonrpc': '2.0',
             'result': datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
@@ -284,6 +282,7 @@ async def process(connection, message):
         if 'method' in payload:
             if 'id' in payload:
                 if payload['method'] == 'heartbeat':
+                    connection.data_since = None
                     await connection.reply_to_heartbeat(payload['id'])
             else:
                 params = None
@@ -427,7 +426,7 @@ def data_arrived(connection):
         connection.data_since = now
     elif now - connection.data_since >= EARLY_REPLY_INTERVAL:
         # The server takes a reply with any id. This one answers no heartbeat in particular.
-        connection.data_since = None
+        connection.data_since = now
         connection.early_reply = asyncio.create_task(connection.reply_to_heartbeat(None))
 
 def restart_heartbeat_timeout(connection, when=None):
