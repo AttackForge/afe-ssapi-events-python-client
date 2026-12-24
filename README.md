@@ -125,3 +125,8 @@ The client saves the timestamp of each event in `.replay_timestamp` after your c
 If your code raises an exception, or the client stops while your code is running, the event is sent
 again on the next connection. Your code can therefore receive an event more than once. Catch the
 exceptions for events that you want to skip, otherwise the client will keep retrying them.
+
+To receive events from an earlier time, stop the client, delete `.replay_timestamp`, and start the
+client with the environment variable `FROM` set to that time e.g. `FROM="2026-01-01T00:00:00.000Z"`.
+`FROM` has no effect while `.replay_timestamp` exists, which it does once the client has subscribed
+without `FROM` or has handled an event.
