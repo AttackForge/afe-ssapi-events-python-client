@@ -98,8 +98,9 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
   as the file held, and at least 1000, the whole file is written again, without the events that a replay no
   longer includes. It is also written whole the first time in each run, when a position moves back, and
   when lines cannot be added. The file is overwritten without being emptied first, so a failed write keeps
-  what it holds. A last line without an end was cut short, and is ignored. A file with only a timestamp, as
-  earlier versions wrote, applies to every type. The file is read only as the client starts. A position
+  what it holds. An empty line goes after the new content until the rest of the older file is removed, and
+  what follows an empty line is ignored. So is a last line without an end, which was cut short. A file with
+  only a timestamp, as earlier versions wrote, applies to every type. The file is read only as the client starts. A position
   later than the present time is then limited to it, unless the file has a handled event of the type: the
   clock of the client is then behind. An event type with no stored position starts from `FROM`, or else
   from ten minutes before the current time, as the server's clock can be behind. That is stored before the
