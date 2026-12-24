@@ -193,6 +193,10 @@ async def success(websocket, result, id):
     del subscription_requests[id]
 
 async def failure(websocket, error, id):
+    if id not in subscription_requests:
+        print('Error from the server:', error, file=sys.stderr)
+        return
+
     print('Subscription request {} failed - exiting'.format(id))
     print(error)
 
