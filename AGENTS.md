@@ -1,0 +1,60 @@
+# AGENTS.md
+
+Reference Python client for the AttackForge Enterprise Self-Service Events API. Customers clone it
+and put their own integration code in `notification()`, so keep it small, readable and easy to
+modify. This repository is public: never commit API keys, tenant hostnames or event data.
+
+## Commands
+
+```sh
+python3 -m venv .venv && source .venv/bin/activate
+pip3 install -r requirements.txt
+HOSTNAME="<tenant host>" EVENTS="vulnerability-created,vulnerability-updated" X_SSAPI_KEY="<key>" python3 main.py
+```
+
+There are no tests, linter or build step. Checking behaviour needs a tenant and an API key, or a
+local mock WebSocket server using TLS (the client always connects with `wss://`). For a mock with a
+self-signed certificate, point `SSL_CERT_FILE` at the certificate instead of editing `main.py`.
+
+## Configuration
+
+All configuration is through environment variables:
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `HOSTNAME` | yes | Tenant host, without a scheme. Some environments, such as containers, already set this to the machine name. |
+| `EVENTS` | yes | Comma-separated event types to subscribe to |
+| `X_SSAPI_KEY` | yes | API key, sent as the `X-SSAPI-KEY` header |
+| `PORT` | no | Defaults to 443 |
+| `FROM` | no | ISO 8601 timestamp to replay events from. Used only when `.replay_timestamp` cannot be read. |
+
+## How it works
+
+Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency). It speaks JSON-RPC
+2.0 over a WebSocket to `/api/ss/events`:
+
+- **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from`. If
+  the request fails or gets no response within 5 seconds, it closes the connection and exits, with
+  code 0.
+- **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`.
+- **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
+  seconds without one, the client closes the connection. The library's own pings are turned off.
+- **Reconnect:** `connect()` calls itself again after 1 second, but only when the message loop raises,
+  as it does when the connection drops. A clean close, from either side, ends the loop without an
+  exception and the process exits. A reconnect attempt that fails also ends the process.
+- **Replay:** each event's `params.timestamp` is written to `.replay_timestamp` in the working
+  directory, and is sent as `from` on the next subscribe. It is stored before `notification()` runs,
+  so an event whose handler fails is not guaranteed to be replayed.
+
+## Conventions
+
+- Keep the `ENTER YOUR INTEGRATION CODE HERE` comments in `notification()`. The README tells
+  customers to look for them.
+- `notification()` is a plain function called on the event loop. Slow work in it blocks heartbeat
+  replies, and an exception it raises drops the connection and reconnects.
+- The bare `except:` in `connect()` hides the cause of a reconnect. Print the exception there when
+  debugging one.
+- Avoid adding dependencies. `websockets` is pinned in `requirements.txt`, and its API changes between
+  major versions (`additional_headers` was once `extra_headers`), so check `main.py` when bumping it.
+- `.replay_timestamp` is runtime state. Do not commit it. Deleting it changes where replay starts.
+- When changing configuration or setup steps, update `README.md` too.
