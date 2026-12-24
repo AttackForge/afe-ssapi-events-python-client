@@ -52,11 +52,6 @@ REMEMBERED_EVENTS = 1000
 CONNECT_TIMEOUT = 30
 SUBSCRIBE_TIMEOUT = 30
 
-# An answer waits behind the events that the server sent before it, which can take longer than the timeout on a slow
-# link. So the client waits for as long again each time at least this many bytes arrived in the meantime. Heartbeats
-# alone, of about 100 bytes each, stay below it, or a request that the server never answers would go unnoticed.
-MIN_RECEIVED_BYTES = 1024
-
 # The server sends a heartbeat every 30 seconds
 HEARTBEAT_TIMEOUT = 30 + 1
 
@@ -96,12 +91,8 @@ class WebSocket(websockets.ClientConnection):
     # Called each time data arrives, also when that is only a part of a message
     on_data = None
 
-    # How many bytes have arrived
-    received_bytes = 0
-
     def data_received(self, data):
         super().data_received(data)
-        self.received_bytes += len(data)
 
         if self.on_data is not None:
             self.on_data()
@@ -284,7 +275,8 @@ async def receive(connection):
         connection.early_reply_timer.cancel()
 
         for request in connection.requests.values():
-            request['timeout'].cancel()
+            if request['timeout'] is not None:
+                request['timeout'].cancel()
 
         for retry in connection.retries:
             retry.cancel()
@@ -425,10 +417,11 @@ def notify(connection, method, params, event_hash, timestamp):
     blocked = loop.time() - started
 
     for request_id, request in connection.requests.items():
-        request['timeout'].cancel()
-        request['timeout'] = loop.call_at(
-            request['timeout'].when() + blocked, subscribe_timed_out, connection, request_id
-        )
+        if request['timeout'] is not None:
+            request['timeout'].cancel()
+            request['timeout'] = loop.call_at(
+                request['timeout'].when() + blocked, subscribe_timed_out, connection, request_id
+            )
 
     # Not once it has passed, as the connection is then dropped already
     if connection.heartbeat_timeout.when() > started:
@@ -660,12 +653,7 @@ async def subscribe(connection):
 async def send_subscription(connection, events, position, attempt=1):
     request_id = str(uuid.uuid4())
 
-    # The server answers without waiting for a replay to end, so a long one does not use up this time
-    timeout = asyncio.get_running_loop().call_later(SUBSCRIBE_TIMEOUT, subscribe_timed_out, connection, request_id)
-    connection.requests[request_id] = {
-        'events': events, 'from': position, 'attempt': attempt, 'timeout': timeout,
-        'received_bytes': connection.websocket.received_bytes
-    }
+    connection.requests[request_id] = { 'events': events, 'from': position, 'attempt': attempt, 'timeout': None }
 
     await connection.send({
         'jsonrpc': '2.0',
@@ -677,18 +665,26 @@ async def send_subscription(connection, events, position, attempt=1):
         'id': request_id
     })
 
-def subscribe_timed_out(connection, request_id):
-    request = connection.requests[request_id]
-    received_bytes = connection.websocket.received_bytes
-
-    # The answer can still be behind what is arriving
-    if received_bytes - request['received_bytes'] >= MIN_RECEIVED_BYTES:
-        request['received_bytes'] = received_bytes
-        request['timeout'] = asyncio.get_running_loop().call_later(
-            SUBSCRIBE_TIMEOUT, subscribe_timed_out, connection, request_id
-        )
+    # The answer waits behind the events that the server sent before it, which can take longer than the timeout on a
+    # slow link. The reply to a ping waits behind them too, so the time for the answer starts once that arrives.
+    try:
+        pong = await connection.websocket.ping()
+    except websockets.ConnectionClosed:
         return
 
+    pong.add_done_callback(lambda pong: start_subscribe_timeout(connection, request_id, pong))
+
+def start_subscribe_timeout(connection, request_id, pong):
+    # The connection closed first, or the answer came first
+    if pong.exception() is not None or request_id not in connection.requests:
+        return
+
+    # The server answers without waiting for a replay to end, so a long one does not use up this time
+    connection.requests[request_id]['timeout'] = asyncio.get_running_loop().call_later(
+        SUBSCRIBE_TIMEOUT, subscribe_timed_out, connection, request_id
+    )
+
+def subscribe_timed_out(connection, request_id):
     connection.drop('Subscription request {} timed out'.format(request_id))
 
 def success(connection, result, id):
@@ -735,7 +731,10 @@ async def retry_subscription(connection, request, delay):
 def end_request(connection, id):
     global failed_connections
 
-    connection.requests.pop(id)['timeout'].cancel()
+    timeout = connection.requests.pop(id)['timeout']
+
+    if timeout is not None:
+        timeout.cancel()
 
     if not connection.requests and not connection.answered:
         connection.answered = True
