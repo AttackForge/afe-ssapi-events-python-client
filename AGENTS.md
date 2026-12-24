@@ -65,9 +65,9 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
   position is sent as `from` on the next subscribe, and the server sends only what is later. It can
   publish an event after another with a later timestamp, so the position is ten minutes before the
   latest `params.timestamp` handled. It moves on after `notification()` returns, so an event whose
-  handler fails, or is interrupted, is replayed. An event that is not later than the position first moves
-  it to 1 ms before that event, for the same reason. The replay then includes events that the client no
-  longer remembers, which are handled again.
+  handler fails, or is interrupted, is replayed. An event that is not later than the position moves
+  it to 1 ms before that event until it is handled, for the same reason. If the handler fails on it, the
+  replay includes events that the client no longer remembers, which are handled again.
 - **Repeats:** a replay includes events already handled. The client skips those, by a hash of the method and
   the whole of `params`. A replayed event holds the fields the user has access to at that time, so after a
   change of access it does not match and is handled again. That is deliberate: matching on the timestamp
