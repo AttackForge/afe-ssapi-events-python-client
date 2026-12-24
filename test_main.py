@@ -12,6 +12,7 @@ import unittest
 
 from datetime import datetime, timedelta, timezone
 from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
 from websockets.frames import Frame, Opcode
 
 # Runs main.py as a child process against a local mock of the Events API.
@@ -248,6 +249,39 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.wait_for_output('Subscribed to the following events:', count=2)
         self.assertIn('handled', self.output)
         self.assertNotIn('timed out', self.output)
+
+    async def test_waits_for_a_response_behind_an_event_that_arrives_slowly(self):
+        self.store((FROM, 'vulnerability-created'), (REPLAY_FROM, 'vulnerability-updated'))
+        await self.start_client(replace={**FAST, 'SUBSCRIBE_TIMEOUT = 30': 'SUBSCRIBE_TIMEOUT = 0.6'})
+        websocket, requests = await self.receive_subscriptions(2)
+        await self.answer(websocket, requests[0])
+        await self.refuse(websocket, requests[1], -32000)
+        request = await self.receive(websocket)
+
+        await self.send_slowly(websocket, 2, method='vulnerability-created', params={
+            'timestamp': TIMESTAMP, 'text': 'x' * 30000
+        })
+        await self.answer(websocket, request)
+        await self.wait_for_output('Subscribed to the following events:', count=2)
+        self.assertIn('method: vulnerability-created', self.output)
+        self.assertNotIn('timed out', self.output)
+        self.assertTrue(self.connections.empty())
+
+    async def test_reconnects_when_only_heartbeats_arrive_instead_of_a_response(self):
+        await self.start_client(replace={'SUBSCRIBE_TIMEOUT = 30': 'SUBSCRIBE_TIMEOUT = 0.6'})
+        websocket, _ = await self.receive_subscriptions(1)
+
+        async def send_heartbeats():
+            while True:
+                await self.send(websocket, method='heartbeat', id='heartbeat-1')
+                await asyncio.sleep(0.1)
+
+        heartbeats = asyncio.create_task(send_heartbeats())
+        await self.wait_for_output('timed out')
+
+        # They went on until the client dropped the connection
+        with self.assertRaises(ConnectionClosed):
+            await self.wait_for(heartbeats)
 
     async def test_continues_after_a_response_to_an_unknown_request(self):
         await self.start_client()

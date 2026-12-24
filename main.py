@@ -52,6 +52,11 @@ REMEMBERED_EVENTS = 1000
 CONNECT_TIMEOUT = 30
 SUBSCRIBE_TIMEOUT = 30
 
+# An answer waits behind the events that the server sent before it, which can take longer than the timeout on a slow
+# link. So the client waits for as long again each time at least this many bytes arrived in the meantime. Heartbeats
+# alone, of about 100 bytes each, stay below it, or a request that the server never answers would go unnoticed.
+MIN_RECEIVED_BYTES = 1024
+
 # The server sends a heartbeat every 30 seconds
 HEARTBEAT_TIMEOUT = 30 + 1
 
@@ -91,8 +96,12 @@ class WebSocket(websockets.ClientConnection):
     # Called each time data arrives, also when that is only a part of a message
     on_data = None
 
+    # How many bytes have arrived
+    received_bytes = 0
+
     def data_received(self, data):
         super().data_received(data)
+        self.received_bytes += len(data)
 
         if self.on_data is not None:
             self.on_data()
@@ -653,7 +662,10 @@ async def send_subscription(connection, events, position, attempt=1):
 
     # The server answers without waiting for a replay to end, so a long one does not use up this time
     timeout = asyncio.get_running_loop().call_later(SUBSCRIBE_TIMEOUT, subscribe_timed_out, connection, request_id)
-    connection.requests[request_id] = { 'events': events, 'from': position, 'attempt': attempt, 'timeout': timeout }
+    connection.requests[request_id] = {
+        'events': events, 'from': position, 'attempt': attempt, 'timeout': timeout,
+        'received_bytes': connection.websocket.received_bytes
+    }
 
     await connection.send({
         'jsonrpc': '2.0',
@@ -666,6 +678,17 @@ async def send_subscription(connection, events, position, attempt=1):
     })
 
 def subscribe_timed_out(connection, request_id):
+    request = connection.requests[request_id]
+    received_bytes = connection.websocket.received_bytes
+
+    # The answer can still be behind what is arriving
+    if received_bytes - request['received_bytes'] >= MIN_RECEIVED_BYTES:
+        request['received_bytes'] = received_bytes
+        request['timeout'] = asyncio.get_running_loop().call_later(
+            SUBSCRIBE_TIMEOUT, subscribe_timed_out, connection, request_id
+        )
+        return
+
     connection.drop('Subscription request {} timed out'.format(request_id))
 
 def success(connection, result, id):
