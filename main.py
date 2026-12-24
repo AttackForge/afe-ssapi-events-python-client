@@ -203,11 +203,12 @@ def handle_event(method, params):
     # again. Comparing only the timestamp and record could drop one of two changes in the same millisecond.
     event_hash = hashlib.sha256(json.dumps([method, params], sort_keys=True).encode()).hexdigest()
     handled = handled_events.setdefault(method, {})
+    position = replay_positions.get(method)
 
     if event_hash not in handled:
         # The server sends only what is later than the position, so without this it would not send this event
         # again if it fails
-        if timestamp is not None and method in replay_positions and timestamp <= replay_positions[method]:
+        if timestamp is not None and position is not None and timestamp <= position:
             replay_positions[method] = timestamp - timedelta(milliseconds=1)
             store_replay()
 
@@ -215,9 +216,9 @@ def handle_event(method, params):
 
     # Only once the event is handled, so that one that fails is replayed
     if timestamp is not None:
-        # Never moves back here, because the events before the position are forgotten
-        position = timestamp - REPLAY_OVERLAP
-        position = max(position, replay_positions.get(method, position))
+        # Never before where it was, because the events before that are forgotten
+        start = timestamp - REPLAY_OVERLAP
+        position = start if position is None else max(start, position)
 
         handled[event_hash] = timestamp
         handled_events[method] = {key: time for key, time in handled.items() if time > position}

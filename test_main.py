@@ -255,6 +255,19 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.output.count('handled first'), 1)
 
+    async def test_keeps_the_position_after_an_event_that_is_earlier_than_it(self):
+        await self.start_client()
+        websocket, _ = await self.accept_subscription()
+
+        for timestamp in [TIMESTAMP, '2026-01-01T12:00:00.000Z']:
+            await self.send(websocket, method='vulnerability-created', params={'timestamp': timestamp})
+
+        await self.wait_for_output('method: vulnerability-created', count=2)
+        await websocket.close(code=1011)
+
+        _, positions = await self.accept_subscriptions(2)
+        self.assertEqual(positions['vulnerability-created'], REPLAY_FROM)
+
     async def test_forgets_the_handled_events_that_are_not_replayed(self):
         await self.start_client()
         websocket, _ = await self.accept_subscription()
