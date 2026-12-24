@@ -185,7 +185,8 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
 
     async def read_output(self):
         while line := await self.client.stdout.readline():
-            self.output += line.decode()
+            # Python ends lines with \r\n on Windows
+            self.output += line.decode().replace('\r\n', '\n')
 
     # Fails, with the output of the client, if it exits or the time runs out first
     async def wait_for(self, awaitable):
