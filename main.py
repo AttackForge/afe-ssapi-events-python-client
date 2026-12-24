@@ -118,7 +118,9 @@ class Connection:
         # The timer for the next reply without a heartbeat, and the task that sends the last one
         self.early_reply_timer = None
         self.early_reply = None
-        self.retries = []
+
+        # Those that send a refused request again, or wait for the reply to a ping
+        self.tasks = []
 
     # Ends the connection without waiting for the server, which can be gone. Messages that have already
     # arrived are still received.
@@ -278,8 +280,8 @@ async def receive(connection):
             if request['timeout'] is not None:
                 request['timeout'].cancel()
 
-        for retry in connection.retries:
-            retry.cancel()
+        for task in connection.tasks:
+            task.cancel()
 
 async def process(connection, message):
     # Only the parsing, as integration code can raise the same error
@@ -653,7 +655,10 @@ async def subscribe(connection):
 async def send_subscription(connection, events, position, attempt=1):
     request_id = str(uuid.uuid4())
 
-    connection.requests[request_id] = { 'events': events, 'from': position, 'attempt': attempt, 'timeout': None }
+    connection.requests[request_id] = { 'events': events, 'from': position, 'attempt': attempt, 'pinged': False }
+
+    # The server answers without waiting for a replay to end, so a long one does not use up this time
+    start_subscribe_timeout(connection, request_id)
 
     await connection.send({
         'jsonrpc': '2.0',
@@ -665,27 +670,33 @@ async def send_subscription(connection, events, position, attempt=1):
         'id': request_id
     })
 
-    # The answer waits behind the events that the server sent before it, which can take longer than the timeout on a
-    # slow link. The reply to a ping waits behind them too, so the time for the answer starts once that arrives.
+def subscribe_timed_out(connection, request_id):
+    request = connection.requests[request_id]
+
+    if request['pinged']:
+        connection.drop('Subscription request {} timed out'.format(request_id))
+        return
+
+    request['pinged'] = True
+    request['timeout'] = None
+    connection.tasks.append(asyncio.create_task(wait_for_ping(connection, request_id)))
+
+# The answer waits behind the events that the server sent before it, which can take longer than the timeout on a
+# slow link. The reply to a ping sent now waits behind the answer, if there is one.
+async def wait_for_ping(connection, request_id):
     try:
-        pong = await connection.websocket.ping()
+        await (await connection.websocket.ping())
     except websockets.ConnectionClosed:
         return
 
-    pong.add_done_callback(lambda pong: start_subscribe_timeout(connection, request_id, pong))
+    # The answer has arrived, but can be behind events that the client has yet to handle
+    if request_id in connection.requests:
+        start_subscribe_timeout(connection, request_id)
 
-def start_subscribe_timeout(connection, request_id, pong):
-    # The connection closed first, or the answer came first
-    if pong.exception() is not None or request_id not in connection.requests:
-        return
-
-    # The server answers without waiting for a replay to end, so a long one does not use up this time
+def start_subscribe_timeout(connection, request_id):
     connection.requests[request_id]['timeout'] = asyncio.get_running_loop().call_later(
         SUBSCRIBE_TIMEOUT, subscribe_timed_out, connection, request_id
     )
-
-def subscribe_timed_out(connection, request_id):
-    connection.drop('Subscription request {} timed out'.format(request_id))
 
 def success(connection, result, id):
     # Not a request of this connection
@@ -719,7 +730,7 @@ def failure(connection, error, id):
     request = connection.requests[id]
     delay = retry_delay(request['attempt'])
     print('Trying again in {} s'.format(delay), file=sys.stderr)
-    connection.retries.append(asyncio.create_task(retry_subscription(connection, request, delay)))
+    connection.tasks.append(asyncio.create_task(retry_subscription(connection, request, delay)))
 
     # Counts as answered, so that events of the types already subscribed to do not wait for this one
     end_request(connection, id)

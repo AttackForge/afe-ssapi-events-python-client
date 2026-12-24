@@ -250,22 +250,27 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('handled', self.output)
         self.assertNotIn('timed out', self.output)
 
-    async def test_waits_for_a_response_behind_an_event_that_arrives_slowly(self):
+    async def test_waits_for_a_response_behind_events_that_arrive_slowly(self):
         self.store((FROM, 'vulnerability-created'), (REPLAY_FROM, 'vulnerability-updated'))
-        await self.start_client(replace={**FAST, 'SUBSCRIBE_TIMEOUT = 30': 'SUBSCRIBE_TIMEOUT = 0.6'})
+        await self.start_client("import time; print('handled'); time.sleep(0.5)", replace={
+            **FAST, 'SUBSCRIBE_TIMEOUT = 30': 'SUBSCRIBE_TIMEOUT = 0.6'
+        })
         websocket, requests = await self.receive_subscriptions(2)
         await self.answer(websocket, requests[0])
         await self.refuse(websocket, requests[1], -32000)
-
-        # On its way before the client sends the request again
-        sending = asyncio.create_task(self.send_slowly(
-            websocket, 2, method='vulnerability-created', params={'timestamp': TIMESTAMP}
-        ))
         request = await self.receive(websocket)
-        await sending
+
+        # The server can start to send an event between the request and its answer
+        await asyncio.sleep(0.2)
+        await self.send_slowly(websocket, 2, method='vulnerability-created', params={'timestamp': TIMESTAMP, 'id': 0})
+
+        # These arrive while the client is blocked
+        for id in range(1, 4):
+            await self.send(websocket, method='vulnerability-created', params={'timestamp': TIMESTAMP, 'id': id})
+
         await self.answer(websocket, request)
         await self.wait_for_output('Subscribed to the following events:', count=2)
-        self.assertIn('method: vulnerability-created', self.output)
+        self.assertEqual(self.output.count('handled'), 4)
         self.assertNotIn('timed out', self.output)
         self.assertTrue(self.connections.empty())
 
