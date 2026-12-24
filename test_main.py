@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+import asyncio
+import json
+import os
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from datetime import datetime
+from websockets.asyncio.server import serve
+
+# Runs main.py as a child process against a local mock of the Events API.
+# The made-up events reach notification(), so any integration code there runs on them.
+
+MAIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'main.py')
+API_KEY = 'test-key'
+FROM = '2026-01-01T00:00:00.000Z'
+TIMEOUT = 15
+
+class ClientTest(unittest.IsolatedAsyncioTestCase):
+
+    # The client always connects using TLS, so create a throwaway certificate for it to trust
+    @classmethod
+    def setUpClass(cls):
+        certificates = tempfile.TemporaryDirectory(prefix='ssapi-events-cert-')
+        cls.addClassCleanup(certificates.cleanup)
+        cls.certificate = os.path.join(certificates.name, 'cert.pem')
+        key = os.path.join(certificates.name, 'key.pem')
+
+        subprocess.run([
+            'openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+            '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
+            '-keyout', key, '-out', cls.certificate
+        ], check=True, capture_output=True)
+
+        cls.ssl_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        cls.ssl_context.load_cert_chain(cls.certificate, key)
+
+    async def asyncSetUp(self):
+        # The client stores .replay_timestamp in its working directory
+        self.directory = tempfile.mkdtemp(prefix='ssapi-events-')
+        self.addCleanup(shutil.rmtree, self.directory)
+
+        self.connections = asyncio.Queue()
+        self.client = None
+        self.output = ''
+
+        async def accept(websocket):
+            self.connections.put_nowait(websocket)
+            await websocket.wait_closed()
+
+        self.server = await serve(accept, '127.0.0.1', 0, ssl=self.ssl_context)
+        port = self.server.sockets[0].getsockname()[1]
+
+        # Not the environment of the shell, which can hold credentials for an integration
+        self.env = {
+            'PYTHONUNBUFFERED': '1',
+            'SSL_CERT_FILE': self.certificate,
+            'HOSTNAME': 'localhost',
+            'PORT': str(port),
+            'EVENTS': 'vulnerability-created, vulnerability-updated',
+            'X_SSAPI_KEY': API_KEY,
+            'FROM': FROM
+        }
+
+    # The client goes first: it writes to the directory and reconnects while it runs
+    async def asyncTearDown(self):
+        if self.client is not None:
+            if self.client.returncode is None:
+                self.client.kill()
+            await self.client.wait()
+            await self.reader
+
+        self.server.close()
+        await self.server.wait_closed()
+
+    async def test_exits_when_a_required_variable_is_missing(self):
+        for name in ['HOSTNAME', 'EVENTS', 'X_SSAPI_KEY']:
+            with self.subTest(name):
+                env = {key: value for key, value in self.env.items() if key != name}
+                result = await asyncio.to_thread(
+                    subprocess.run, [sys.executable, MAIN], cwd=self.directory, env=env,
+                    capture_output=True, text=True, timeout=TIMEOUT
+                )
+
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('Environment variable {} is undefined'.format(name), result.stderr)
+
+    async def test_sends_the_api_key_and_subscribes_to_the_events(self):
+        await self.start_client()
+        websocket, subscription = await self.accept_subscription()
+
+        self.assertEqual(websocket.request.path, '/api/ss/events')
+        self.assertEqual(websocket.request.headers['X-SSAPI-KEY'], API_KEY)
+
+        self.assertEqual(subscription['jsonrpc'], '2.0')
+        self.assertEqual(subscription['method'], 'subscribe')
+        self.assertEqual(subscription['params'], {
+            'events': ['vulnerability-created', 'vulnerability-updated'],
+            'from': FROM
+        })
+
+        await self.wait_for_output('Subscribed to the following events:')
+
+    async def test_exits_when_the_subscription_is_refused(self):
+        await self.start_client()
+        websocket = await self.wait_for(self.connections.get())
+        subscription = await self.receive(websocket)
+
+        await self.send(websocket, id=subscription['id'], error={'code': -32000, 'message': 'refused'})
+
+        # Not wait_for() of this class, which fails when the client exits
+        await asyncio.wait_for(self.client.wait(), TIMEOUT)
+        await self.reader
+        self.assertIn('Subscription request {} failed'.format(subscription['id']), self.output)
+
+    async def test_answers_a_heartbeat(self):
+        await self.start_client()
+        websocket, _ = await self.accept_subscription()
+
+        await self.send(websocket, method='heartbeat', id='heartbeat-1')
+        reply = await self.receive(websocket)
+
+        self.assertEqual(reply['jsonrpc'], '2.0')
+        self.assertEqual(reply['id'], 'heartbeat-1')
+        self.assertIsNotNone(datetime.fromisoformat(reply['result']).tzinfo)
+
+    # Relies on notification() printing the event
+    async def test_delivers_an_event_to_notification(self):
+        await self.start_client()
+        websocket, _ = await self.accept_subscription()
+
+        params = {'timestamp': '2026-01-02T03:04:05.678Z', 'vulnerability': {'id': 'example'}}
+        await self.send(websocket, method='vulnerability-created', params=params)
+
+        await self.wait_for_output('method: vulnerability-created\n')
+        await self.wait_for_output(json.dumps(params, indent=2))
+
+    async def test_continues_after_a_message_that_is_not_json(self):
+        await self.start_client()
+        websocket, _ = await self.accept_subscription()
+
+        await websocket.send('not json')
+        await self.wait_for_output('error parsing message')
+
+        await self.send(websocket, method='heartbeat', id='heartbeat-1')
+        self.assertEqual((await self.receive(websocket))['id'], 'heartbeat-1')
+
+    async def test_replays_from_the_stored_timestamp(self):
+        timestamp = '2026-01-02T03:04:05.678Z'
+        with open(os.path.join(self.directory, '.replay_timestamp'), 'w') as f:
+            f.write(timestamp)
+
+        await self.start_client()
+        _, subscription = await self.accept_subscription()
+
+        self.assertEqual(subscription['params']['from'], timestamp)
+
+    async def test_reconnects_and_replays_from_the_last_event(self):
+        await self.start_client()
+        websocket, _ = await self.accept_subscription()
+
+        timestamp = '2026-01-02T03:04:05.678Z'
+        await self.send(websocket, method='vulnerability-created', params={'timestamp': timestamp})
+
+        await websocket.close(code=1011)
+        _, subscription = await self.accept_subscription()
+
+        self.assertEqual(subscription['params']['from'], timestamp)
+
+    async def start_client(self):
+        self.client = await asyncio.create_subprocess_exec(
+            sys.executable, MAIN, cwd=self.directory, env=self.env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+        )
+        self.reader = asyncio.create_task(self.read_output())
+
+    async def read_output(self):
+        while line := await self.client.stdout.readline():
+            self.output += line.decode()
+
+    # Fails, with the output of the client, if it exits or the time runs out first
+    async def wait_for(self, awaitable):
+        task = asyncio.ensure_future(awaitable)
+        exited = asyncio.create_task(self.client.wait())
+
+        try:
+            await asyncio.wait([task, exited], timeout=TIMEOUT, return_when=asyncio.FIRST_COMPLETED)
+
+            if task.done():
+                return task.result()
+
+            if exited.done():
+                await self.reader
+                reason = 'The client exited with code {}'.format(exited.result())
+            else:
+                reason = 'Timed out'
+
+            self.fail('{}. Output of the client:\n{}'.format(reason, self.output))
+        finally:
+            task.cancel()
+            exited.cancel()
+
+    async def wait_for_output(self, text):
+        async def poll():
+            while text not in self.output:
+                await asyncio.sleep(0.01)
+
+        await self.wait_for(poll())
+
+    # Waits for the client to connect and subscribe, and confirms the subscription
+    async def accept_subscription(self):
+        websocket = await self.wait_for(self.connections.get())
+        subscription = await self.receive(websocket)
+        await self.send(websocket, result=subscription['params']['events'], id=subscription['id'])
+
+        return websocket, subscription
+
+    async def receive(self, websocket):
+        return json.loads(await self.wait_for(websocket.recv()))
+
+    async def send(self, websocket, **message):
+        await websocket.send(json.dumps({'jsonrpc': '2.0', **message}))
+
+if __name__ == '__main__':
+    unittest.main()

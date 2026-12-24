@@ -10,11 +10,22 @@ modify. This repository is public: never commit API keys, tenant hostnames or ev
 python3 -m venv .venv && source .venv/bin/activate
 pip3 install -r requirements.txt
 HOSTNAME="<tenant host>" EVENTS="vulnerability-created,vulnerability-updated" X_SSAPI_KEY="<key>" python3 main.py
+python3 test_main.py
 ```
 
-There are no tests, linter or build step. Checking behaviour needs a tenant and an API key, or a
-local mock WebSocket server using TLS (the client always connects with `wss://`). For a mock with a
-self-signed certificate, point `SSL_CERT_FILE` at the certificate instead of editing `main.py`.
+There is no linter or build step.
+
+`test_main.py` uses only `unittest` and the pinned `websockets`. It runs `main.py` as a child process
+in a temporary directory, against a mock of the Events API on localhost. The client always connects
+with `wss://`, so the tests create a throwaway certificate with `openssl`, which must be installed,
+and point `SSL_CERT_FILE` at it.
+
+The tests send made-up events to the real `notification()`, so in a copy with integration code they
+run that code too. The client gets only the environment variables the tests set, not those of the
+shell. The event test relies on `notification()` printing the event.
+
+The 5 second subscription timeout and the 31 second heartbeat timeout are not tested. Nor are the
+cases in which the client exits instead of reconnecting.
 
 ## Configuration
 
