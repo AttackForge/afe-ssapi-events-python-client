@@ -779,6 +779,33 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(self.output.count('started'), 4)
         await self.wait_for_output('started', count=5)
 
+    async def test_replies_to_the_server_between_slow_events_after_a_heartbeat(self):
+        await self.start_client("import time; print('started'); time.sleep(0.5)", replace={
+            'EARLY_REPLY_INTERVAL = 10': 'EARLY_REPLY_INTERVAL = 0.4'
+        })
+        websocket, _ = await self.accept_subscription()
+
+        # The rest have all arrived before the client has handled the first event
+        await self.send(websocket, method='vulnerability-created', params={'timestamp': TIMESTAMP, 'id': 0})
+        await self.send(websocket, method='heartbeat', id='heartbeat-1')
+
+        for id in range(1, 6):
+            await self.send(websocket, method='vulnerability-created', params={'timestamp': TIMESTAMP, 'id': id})
+
+        while (await self.receive(websocket))['id'] != 'heartbeat-1':
+            pass
+
+        self.assertIsNone((await self.receive(websocket))['id'])
+        self.assertLess(self.output.count('started'), 5)
+        await self.wait_for_output('started', count=6)
+
+    # The client cannot tell this from a large event that stalls right after a heartbeat
+    async def test_replies_to_the_server_when_nothing_arrives_after_a_heartbeat(self):
+        await self.start_client(replace={'EARLY_REPLY_INTERVAL = 10': 'EARLY_REPLY_INTERVAL = 0.4'})
+        websocket, _ = await self.accept_subscription()
+        await self.answer_heartbeat(websocket)
+        self.assertIsNone((await self.receive(websocket))['id'])
+
     async def test_replies_to_the_server_while_many_events_arrive(self):
         await self.start_client(replace={'EARLY_REPLY_INTERVAL = 10': 'EARLY_REPLY_INTERVAL = 0.4'})
         websocket, _ = await self.accept_subscription()
