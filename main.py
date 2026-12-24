@@ -21,6 +21,7 @@ def notification(method, params):
     # params contains the event body e.g. JSON object with timestamp & vulnerability details
 
 subscription_requests = {}
+replay_timestamp = None
 
 def signal_handler(signum, frame):
     sys.exit()
@@ -137,6 +138,10 @@ async def heartbeat(websocket):
     await websocket.close()
 
 def load_replay_timestamp():
+    # Set once this run has stored one, even if writing the file failed
+    if replay_timestamp is not None:
+        return replay_timestamp
+
     timestamp = None
 
     try:
@@ -163,8 +168,15 @@ def load_replay_timestamp():
     return timestamp
 
 def store_replay_timestamp(timestamp):
-    with open('.replay_timestamp', 'w') as f:
-        f.write(timestamp)
+    global replay_timestamp
+    replay_timestamp = timestamp
+
+    # Not raised, as that would reconnect and replay an event that has been handled
+    try:
+        with open('.replay_timestamp', 'w') as f:
+            f.write(timestamp)
+    except OSError as err:
+        print('Could not store the replay timestamp: {}'.format(err), file=sys.stderr)
 
 async def subscribe(websocket):
     events = list(map(lambda x: x.strip(), os.environ['EVENTS'].split(',')))
