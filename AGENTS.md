@@ -93,13 +93,17 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
   timestamp and record ID instead could drop one of two changes to a record in the same millisecond.
 - **Stored positions:** `.replay_timestamp` in the working directory has a line with the position and name
   of each event type, then one with the timestamp, hash and event type of each handled event that a
-  replay would include. A file with only a timestamp, as earlier versions wrote, applies to every type. It
-  is read only as the client starts. A position later than the present time is then limited to it, unless
-  the file has a handled event of the type: the clock of the client is then behind. The file is
-  overwritten without being emptied first, so a failed write keeps what it holds. An event type with no
-  stored position starts from `FROM`, or else from ten minutes before the current time, as the server's
-  clock can be behind. That is stored before the first event is handled and, without `FROM`, once a
-  subscription succeeds.
+  replay would include. Each event handled after that adds its own line, and one with the position of its
+  type if that moved, so the last position of a type is the one that applies. Once as many lines were added
+  as the file held, and at least 1000, the whole file is written again, without the events that a replay no
+  longer includes. It is also written whole the first time in each run, when a position moves back, and
+  when lines cannot be added. The file is overwritten without being emptied first, so a failed write keeps
+  what it holds. A last line without an end was cut short, and is ignored. A file with only a timestamp, as
+  earlier versions wrote, applies to every type. The file is read only as the client starts. A position
+  later than the present time is then limited to it, unless the file has a handled event of the type: the
+  clock of the client is then behind. An event type with no stored position starts from `FROM`, or else
+  from ten minutes before the current time, as the server's clock can be behind. That is stored before the
+  first event is handled and, without `FROM`, once a subscription succeeds.
 
 ## Conventions
 

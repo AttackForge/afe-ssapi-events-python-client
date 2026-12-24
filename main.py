@@ -30,6 +30,14 @@ replay_positions = {}
 # Whether .replay_timestamp holds the replay of every event type
 replay_stored = False
 
+# Writing the whole file after each event would take longer and longer in a burst of events. So lines are added to
+# it, and it is written again after this many, or after as many as it then held if that is more.
+MIN_ADDED_LINES = 1000
+
+# How many more lines can be added. None before this run has written the file, as what it holds can be cut short
+# or in the format of an earlier version.
+lines_to_add = 0
+
 # How long before the latest event the replay starts, because the server can publish an event after
 # another with a later timestamp
 REPLAY_OVERLAP = timedelta(minutes=10)
@@ -325,20 +333,24 @@ def handle_event(connection, method, params):
     # before where it was, because the events before that can be forgotten.
     start = max(position, min(timestamp, datetime.now(timezone.utc)) - REPLAY_OVERLAP)
 
-    if start != replay_positions[method]:
-        replay_positions[method] = start
-        replay_stored = False
+    changes = []
 
     if event_hash not in handled:
         handled[event_hash] = timestamp
-        replay_stored = False
+        changes.append(handled_line(method, event_hash, timestamp))
 
         for key in list(handled)[:-REMEMBERED_EVENTS]:
             if handled[key] <= start:
                 del handled[key]
 
+    # Added after the handled event, as a write that is cut short loses the end: the event is then repeated at
+    # worst, and none is lost
+    if start != replay_positions[method]:
+        replay_positions[method] = start
+        changes.append(position_line(method, start))
+
     # Skipping an event of a replay usually changes nothing
-    if not replay_stored:
+    if not replay_stored or (changes and not add_to_replay(changes)):
         store_replay()
 
 # Returns whether the integration code handled the event. If not, the connection is dropped to replay it.
@@ -435,10 +447,16 @@ def load_replay():
 
     try:
         with open('.replay_timestamp', 'r', encoding='utf-8') as f:
-            lines = f.read().splitlines()
+            stored = f.read()
     except (OSError, ValueError):
         # Nothing is stored before the first subscription
-        lines = []
+        stored = ''
+
+    lines = stored.splitlines()
+
+    # A failed write cut the last line short. Earlier versions stored a single line without an end.
+    if len(lines) > 1 and not stored.endswith('\n'):
+        lines.pop()
 
     for line in lines:
         fields = line.split()
@@ -448,11 +466,10 @@ def load_replay():
             continue
 
         if len(lines) == 1 and len(fields) == 1:
-            # Earlier versions stored only a timestamp, for all event types. After other lines, it is one that a
-            # failed write cut short.
+            # Earlier versions stored only a timestamp, for all event types
             replay_positions.update(dict.fromkeys(event_types(), timestamp))
-        elif len(fields) == 2 and not handled_events:
-            # Positions come first. After a handled event, it is what a failed write left of a longer line.
+        elif len(fields) == 2:
+            # The last one of an event type applies
             replay_positions[fields[1]] = timestamp
         elif len(fields) == 3:
             handled_events.setdefault(fields[2], {})[fields[1]] = timestamp
@@ -487,20 +504,46 @@ def load_replay():
     for event in missing:
         replay_positions[event] = start
 
+def position_line(event, position):
+    return '{} {}\n'.format(format_timestamp(position), event)
+
+def handled_line(event, event_hash, timestamp):
+    return '{} {} {}\n'.format(format_timestamp(timestamp), event_hash, event)
+
 def open_without_emptying(path, flags):
     return os.open(path, flags & ~os.O_TRUNC, 0o666)
 
+def open_without_creating(path, flags):
+    return os.open(path, flags & ~os.O_CREAT)
+
+# Returns whether the lines were added. If not, the whole file has to be written.
+def add_to_replay(lines):
+    global lines_to_add
+
+    if lines_to_add < len(lines):
+        return False
+
+    try:
+        # Not created, as a file with only these lines would lack the other event types
+        with open('.replay_timestamp', 'a', encoding='utf-8', opener=open_without_creating) as f:
+            f.write(''.join(lines))
+    except OSError:
+        return False
+
+    lines_to_add -= len(lines)
+    return True
+
 def store_replay():
-    global replay_stored
+    global replay_stored, lines_to_add
 
     # The positions go first, because a write that is cut short loses the end
-    lines = ['{} {}\n'.format(format_timestamp(position), event) for event, position in replay_positions.items()]
+    lines = [position_line(event, position) for event, position in replay_positions.items()]
 
     # So that a restarted client skips the ones that a replay would include
     for event, position in replay_positions.items():
         for key, time in handled_events.get(event, {}).items():
             if time > position:
-                lines.append('{} {} {}\n'.format(format_timestamp(time), key, event))
+                lines.append(handled_line(event, key, time))
 
     # Not raised, as that would reconnect and replay an event that has been handled
     try:
@@ -510,6 +553,7 @@ def store_replay():
             f.truncate()
 
         replay_stored = True
+        lines_to_add = max(MIN_ADDED_LINES, len(lines))
     except OSError as err:
         replay_stored = False
         print('Could not store the replay timestamps: {}'.format(err), file=sys.stderr)
