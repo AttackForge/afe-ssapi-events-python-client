@@ -32,8 +32,10 @@ replay_positions = {}
 # another with a later timestamp
 REPLAY_OVERLAP = timedelta(minutes=10)
 
-# For each event type, the hash and timestamp of every handled event that a replay would include
+# For each event type, the hash and timestamp of every handled event that a replay would include, and of the
+# last ones before that. An event can move the position on while a replay from the earlier one is on its way.
 handled_events = {}
+REMEMBERED_EVENTS = 1000
 
 # Subscribing again, in seconds, restores event types that the server stopped sending while the user
 # had no access to them
@@ -216,13 +218,17 @@ def handle_event(method, params):
 
     # Only once the event is handled, so that one that fails is replayed
     if timestamp is not None:
-        # Never before where it was, because the events before that are forgotten
+        # Never before where it was, because the events before that can be forgotten
         start = timestamp - REPLAY_OVERLAP
         position = start if position is None else max(start, position)
 
         handled[event_hash] = timestamp
-        handled_events[method] = {key: time for key, time in handled.items() if time > position}
         replay_positions[method] = position
+
+        for key in list(handled)[:-REMEMBERED_EVENTS]:
+            if handled[key] <= position:
+                del handled[key]
+
         store_replay()
 
 async def heartbeat(websocket):
@@ -311,9 +317,11 @@ def store_replay():
     # The positions go first, because a write that is cut short loses the end
     lines = ['{} {}\n'.format(format_timestamp(position), event) for event, position in replay_positions.items()]
 
-    # So that a restarted client skips these too
-    for event, handled in handled_events.items():
-        lines += ['{} {} {}\n'.format(format_timestamp(time), key, event) for key, time in handled.items()]
+    # So that a restarted client skips the ones that a replay would include
+    for event, position in replay_positions.items():
+        for key, time in handled_events.get(event, {}).items():
+            if time > position:
+                lines.append('{} {} {}\n'.format(format_timestamp(time), key, event))
 
     # Not raised, as that would reconnect and replay an event that has been handled
     try:

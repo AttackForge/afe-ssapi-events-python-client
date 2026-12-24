@@ -268,7 +268,27 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         _, positions = await self.accept_subscriptions(2)
         self.assertEqual(positions['vulnerability-created'], REPLAY_FROM)
 
-    async def test_forgets_the_handled_events_that_are_not_replayed(self):
+    async def test_remembers_the_last_handled_events_that_are_before_the_position(self):
+        await self.start_client(
+            "print('handled', params['id'], 'end')", replace={'REMEMBERED_EVENTS = 1000': 'REMEMBERED_EVENTS = 2'}
+        )
+        websocket, _ = await self.accept_subscription()
+
+        first, second, third = [
+            {'timestamp': '2026-01-02T0{}:00:00.000Z'.format(hour), 'id': hour} for hour in [1, 2, 3]
+        ]
+
+        # The first is forgotten only once there are two later ones
+        for params in [first, second, first, third, first]:
+            await self.send(websocket, method='vulnerability-created', params=params)
+
+        await self.send(websocket, method='heartbeat', id='heartbeat-1')
+        await self.receive(websocket)
+        await self.wait_for_output('end', count=4)
+        handled = [line.split()[1] for line in self.output.splitlines() if line.startswith('handled')]
+        self.assertEqual(handled, ['1', '2', '3', '1'])
+
+    async def test_does_not_store_the_handled_events_that_are_not_replayed(self):
         await self.start_client()
         websocket, _ = await self.accept_subscription()
 

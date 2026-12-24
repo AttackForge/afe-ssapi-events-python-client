@@ -68,8 +68,10 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
   handler fails, or is interrupted, is replayed. An event that is not later than the position moves
   it to 1 ms before that event until it is handled, for the same reason. If the handler fails on it, the
   replay includes events that the client no longer remembers, which are handled again.
-- **Repeats:** a replay includes events already handled. The client skips those, by a hash of the method and
-  the whole of `params`. A replayed event holds the fields the user has access to at that time, so after a
+- **Repeats:** a replay includes events already handled. The client skips those it remembers, which are the
+  last 1000 it handled of the type and any later than the position. It remembers more than the next replay
+  includes, because an event can move the position on while a replay from the earlier position is on its
+  way. It recognises them by a hash of the method and the whole of `params`. A replayed event holds the fields the user has access to at that time, so after a
   change of access it does not match and is handled again. That is deliberate: matching on the timestamp
   and record ID instead could drop one of two changes to a record in the same millisecond.
 - **Stored positions:** `.replay_timestamp` in the working directory has a line with the position and name
