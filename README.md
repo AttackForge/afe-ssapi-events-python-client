@@ -148,6 +148,11 @@ can arrive before the event that created the record. Raise an exception for such
 failure on, the client asks for the events of another type first each time it reconnects, until the update
 succeeds.
 
+Do not raise it without a limit. The event that created the record never arrives if it is from before the
+replay started, such as for a record that is older than your first use of the client. The update would then
+be retried forever, and no later event of its type handled. After a number of failures, create the record
+from the update, or skip the update by returning without an exception.
+
 Make sure that your code can handle an event twice. That happens:
 
 - when the client stops while your code is running
