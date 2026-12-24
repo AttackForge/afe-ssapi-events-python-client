@@ -80,50 +80,52 @@ async def connect():
                 await connect()
 
 async def process(websocket, message):
+    # Only the parsing, as integration code can raise the same error
     try:
         payload = json.loads(message)
-
-        if 'jsonrpc' in payload and payload['jsonrpc'] == '2.0':
-            if 'method' in payload:
-                if 'id' in payload:
-                    if payload['method'] == 'heartbeat':
-                        await websocket.send(json.dumps({
-                            'jsonrpc': '2.0',
-                            'result': datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
-                            'id': payload['id']
-                        }))
-
-                        global heartbeat_task
-                        heartbeat_task.cancel()
-                        heartbeat_task = asyncio.create_task(heartbeat(websocket))
-                else:
-                    params = None
-
-                    if 'params' in payload:
-                        params = payload['params']
-
-                    if 'timestamp' in params:
-                        store_replay_timestamp(params['timestamp'])
-
-                    notification(payload['method'], params)
-
-            elif 'result' in payload and 'id' in payload:
-                await success(websocket, payload['result'], payload['id'])
-            elif 'error' in payload and 'id' in payload:
-                await failure(websocket, payload['error'], payload['id'])
-            else:
-                print('unsupported message format', file=sys.stderr)
-
     except JSONDecodeError as err:
         print('error parsing message', file=sys.stderr)
         print(err, file=sys.stderr)
+        return
+
+    if 'jsonrpc' in payload and payload['jsonrpc'] == '2.0':
+        if 'method' in payload:
+            if 'id' in payload:
+                if payload['method'] == 'heartbeat':
+                    await websocket.send(json.dumps({
+                        'jsonrpc': '2.0',
+                        'result': datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
+                        'id': payload['id']
+                    }))
+
+                    global heartbeat_task
+                    heartbeat_task.cancel()
+                    heartbeat_task = asyncio.create_task(heartbeat(websocket))
+            else:
+                params = None
+
+                if 'params' in payload:
+                    params = payload['params']
+
+                notification(payload['method'], params)
+
+                # Only once the event is handled, so that one that fails is replayed
+                if params is not None and 'timestamp' in params:
+                    store_replay_timestamp(params['timestamp'])
+
+        elif 'result' in payload and 'id' in payload:
+            await success(websocket, payload['result'], payload['id'])
+        elif 'error' in payload and 'id' in payload:
+            await failure(websocket, payload['error'], payload['id'])
+        else:
+            print('unsupported message format', file=sys.stderr)
 
 async def heartbeat(websocket):
     await asyncio.sleep(30 + 1)
     await websocket.close()
 
 def load_replay_timestamp():
-    timestamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+    timestamp = None
 
     try:
         with open('.replay_timestamp', 'r') as f:
@@ -138,6 +140,13 @@ def load_replay_timestamp():
         if 'FROM' in os.environ:
             print('Loaded replay timestamp from environment: {}'.format(os.environ['FROM']))
             timestamp = os.environ['FROM']
+
+    if timestamp is None:
+        now = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+        timestamp = now.replace('+00:00', 'Z')
+
+        # So that the next subscription does not start later, before any event is handled
+        store_replay_timestamp(timestamp)
 
     return timestamp
 

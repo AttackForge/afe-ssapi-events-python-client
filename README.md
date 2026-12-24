@@ -117,3 +117,8 @@ Your code will replace the following section within this file:
     # ENTER YOUR INTEGRATION CODE HERE
     # method contains the event type e.g. vulnerability-created
     # params contains the event body e.g. JSON object with timestamp & vulnerability details
+
+The client saves the timestamp of each event in `.replay_timestamp` after your code has handled it.
+If your code raises an exception, or the client stops while your code is running, the event is sent
+again on the next connection. Your code can therefore receive an event more than once. Catch the
+exceptions for events that you want to skip, otherwise the client will keep retrying them.

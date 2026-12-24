@@ -20,8 +20,8 @@ in a temporary directory, against a mock of the Events API on localhost. The cli
 with `wss://`, so the tests create a throwaway certificate with `openssl`, which must be installed,
 and point `SSL_CERT_FILE` at it.
 
-The tests send made-up events to the real `notification()`, so in a copy with integration code they
-run that code too. The client gets the environment variables the tests set, not those of the shell,
+Most tests send made-up events to the real `notification()`, so in a copy with integration code they
+run that code too. Those of failing integration code replace `notification()` in a temporary copy. The client gets the environment variables the tests set, not those of the shell,
 except the two that Python itself can need: `SYSTEMROOT` and `LD_LIBRARY_PATH`. The event test relies
 on `notification()` printing the event.
 
@@ -55,15 +55,17 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
   as it does when the connection drops. A clean close, from either side, ends the loop without an
   exception and the process exits. A reconnect attempt that fails also ends the process.
 - **Replay:** each event's `params.timestamp` is written to `.replay_timestamp` in the working
-  directory, and is sent as `from` on the next subscribe. It is stored before `notification()` runs,
-  so an event whose handler fails is not guaranteed to be replayed.
+  directory, and is sent as `from` on the next subscribe. It is stored after `notification()` returns,
+  so an event whose handler fails, or is interrupted, is replayed. With neither a stored timestamp nor
+  `FROM`, the client stores the current time when it first subscribes.
 
 ## Conventions
 
 - Keep the `ENTER YOUR INTEGRATION CODE HERE` comments in `notification()`. The README tells
   customers to look for them.
 - `notification()` is a plain function called on the event loop. Slow work in it blocks heartbeat
-  replies, and an exception it raises drops the connection and reconnects.
+  replies. An exception it raises drops the connection and reconnects, which replays the same event:
+  one that always fails is retried until the handler catches the exception.
 - The bare `except:` in `connect()` hides the cause of a reconnect. Print the exception there when
   debugging one.
 - Avoid adding dependencies. `websockets` is pinned in `requirements.txt`, and its API changes between
