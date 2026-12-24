@@ -107,8 +107,13 @@ If your client is successfully subscribed to the events, you should see similar 
 
 	Subscribed to the following events: [ 'vulnerability-created', 'vulnerability-updated' ]
 
+After a restart there can be several of these lines, because event types with different replay positions
+are subscribed to separately. The client also subscribes again every hour, so that events resume after your
+access to them was removed and then restored.
+
 If the connection is lost or cannot be made, the client prints the reason and tries again every second
-until you stop it. It exits by itself only if your subscription is refused.
+until you stop it. It exits by itself only if a setting is not valid, or if your subscription is refused
+after it connects.
 
 Your client is now working and you will see new events output to the terminal as they are
 pushed from AttackForge.
@@ -121,14 +126,15 @@ Your code will replace the following section within this file:
     # method contains the event type e.g. vulnerability-created
     # params contains the event body e.g. JSON object with timestamp & vulnerability details
 
-The client saves the timestamp of each event in `.replay_timestamp` after your code has handled it.
+The client saves the timestamp of the last event of each type in `.replay_timestamp` after your code has handled it.
 If your code raises an exception, or the client stops while your code is running, the event is sent
 again on the next connection. Your code can therefore receive an event more than once. Catch the
 exceptions for events that you want to skip, otherwise the client will keep retrying them.
-An event is not sent again if your code has already handled another event with the same or a later
-timestamp, so handle temporary failures, such as an unavailable ticketing system, in your code.
+An event is not sent again if your code has already handled another event of its type with the same or a
+later timestamp, so handle temporary failures, such as an unavailable ticketing system, in your code.
 
 To receive events from an earlier time, stop the client, delete `.replay_timestamp`, and start the
 client with the environment variable `FROM` set to that time e.g. `FROM="2026-01-01T00:00:00.000Z"`.
-`FROM` has no effect while `.replay_timestamp` exists, which it does once the client has subscribed
-without `FROM` or has handled an event.
+`FROM` has no effect on an event type that is in `.replay_timestamp`. Every type in `EVENTS` is, once the
+client has subscribed without `FROM` or has handled an event. A type that you add later is not, so it
+starts from `FROM`, or from the time the client starts.

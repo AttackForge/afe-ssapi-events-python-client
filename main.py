@@ -21,7 +21,14 @@ def notification(method, params):
     # params contains the event body e.g. JSON object with timestamp & vulnerability details
 
 subscription_requests = {}
-replay_timestamp = None
+
+# Where the replay of each event type starts on the next subscribe. One position for all types would
+# lose events of a type that the server stops sending for a time, as the other types move it on.
+replay_positions = {}
+
+# Subscribing again, in seconds, restores event types that the server stopped sending while the user
+# had no access to them
+RESUBSCRIBE_INTERVAL = 60 * 60
 
 def signal_handler(signum, frame):
     sys.exit()
@@ -44,6 +51,12 @@ async def connect():
     if 'X_SSAPI_KEY' not in os.environ:
         print('Environment variable X_SSAPI_KEY is undefined', file=sys.stderr)
         sys.exit(1)
+
+    if not event_types():
+        print('Environment variable EVENTS has no event types', file=sys.stderr)
+        sys.exit(1)
+
+    load_replay_positions()
 
     port = 443
 
@@ -77,6 +90,7 @@ async def connect():
 async def receive(websocket):
     global heartbeat_task
     heartbeat_task = asyncio.create_task(heartbeat(websocket))
+    resubscribe_task = asyncio.create_task(resubscribe(websocket))
 
     try:
         await subscribe(websocket)
@@ -86,6 +100,7 @@ async def receive(websocket):
     finally:
         # These belong to this connection, not to the next one
         heartbeat_task.cancel()
+        resubscribe_task.cancel()
 
         for request in subscription_requests.values():
             request['timeout_task'].cancel()
@@ -124,10 +139,11 @@ async def process(websocket, message):
 
                 # Only once the event is handled, so that one that fails is replayed
                 timestamp = params.get('timestamp') if isinstance(params, dict) else None
+                timestamp = parse_timestamp(timestamp)
 
-                # The server always sends this format: 2026-01-01T00:00:00.000Z
-                if isinstance(timestamp, str) and len(timestamp) == 24:
-                    store_replay_timestamp(timestamp)
+                if timestamp is not None:
+                    replay_positions[payload['method']] = timestamp
+                    store_replay_positions()
 
         elif 'result' in payload and 'id' in payload:
             await success(websocket, payload['result'], payload['id'])
@@ -140,54 +156,101 @@ async def heartbeat(websocket):
     await asyncio.sleep(30 + 1)
     await websocket.close()
 
-def load_replay_timestamp():
-    global replay_timestamp
+async def resubscribe(websocket):
+    while True:
+        await asyncio.sleep(RESUBSCRIBE_INTERVAL)
+        await subscribe(websocket, exit_on_failure=False)
 
-    # Set once this run has handled an event, or has started from the current time
-    if replay_timestamp is not None:
-        return replay_timestamp
+def event_types():
+    events = [event.strip() for event in os.environ['EVENTS'].split(',')]
 
-    timestamp = None
+    # Without repeats, in the same order
+    return list(dict.fromkeys(event for event in events if event))
 
+# Returns None for anything but an ISO 8601 timestamp with a time zone
+def parse_timestamp(value):
     try:
-        with open('.replay_timestamp', 'r') as f:
-            result = f.read(24)
+        timestamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    except (AttributeError, ValueError):
+        return None
 
-            if len(result) == 24:
-                timestamp = result
-                print('Loaded replay timestamp from storage: {}'.format(timestamp))
-            else:
-                print('Invalid timestamp stored in ".replay_timestamp"')
-    except Exception:
+    return timestamp if timestamp.tzinfo is not None else None
+
+# The format of the server: 2026-01-01T00:00:00.000Z
+def format_timestamp(timestamp):
+    timestamp = timestamp.astimezone(timezone.utc).isoformat(timespec='milliseconds')
+    return timestamp.replace('+00:00', 'Z')
+
+def load_replay_positions():
+    try:
+        with open('.replay_timestamp', 'r', encoding='utf-8') as f:
+            lines = f.read().splitlines()
+    except (OSError, ValueError):
         # Nothing is stored before the first subscription
-        pass
+        lines = []
 
-    if timestamp is None and 'FROM' in os.environ:
+    for line in lines:
+        # A timestamp and an event type. Earlier versions stored only a timestamp, for all types.
+        timestamp, _, event = line.partition(' ')
+        position = parse_timestamp(timestamp)
+
+        if position is not None:
+            for event in [event] if event else event_types():
+                replay_positions[event] = position
+
+    if replay_positions:
+        print('Loaded replay timestamps from storage:')
+
+        for event, position in replay_positions.items():
+            print('  {} {}'.format(format_timestamp(position), event))
+    elif lines:
+        print('Invalid timestamp stored in ".replay_timestamp"')
+
+    missing = [event for event in event_types() if event not in replay_positions]
+
+    if not missing:
+        return
+
+    start = datetime.now(timezone.utc)
+
+    if os.environ.get('FROM'):
+        start = parse_timestamp(os.environ['FROM'])
+
+        if start is None:
+            print('Environment variable FROM is not a timestamp such as 2026-01-01T00:00:00.000Z', file=sys.stderr)
+            sys.exit(1)
+
         print('Loaded replay timestamp from environment: {}'.format(os.environ['FROM']))
-        timestamp = os.environ['FROM']
 
-    if timestamp is None:
-        now = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
-        timestamp = now.replace('+00:00', 'Z')
+    for event in missing:
+        replay_positions[event] = start
 
-        # So that a reconnect does not start later. success() stores it, for a restart.
-        replay_timestamp = timestamp
+def open_without_emptying(path, flags):
+    return os.open(path, flags & ~os.O_TRUNC, 0o666)
 
-    return timestamp
-
-def store_replay_timestamp(timestamp):
-    global replay_timestamp
-    replay_timestamp = timestamp
+def store_replay_positions():
+    lines = ['{} {}\n'.format(format_timestamp(position), event) for event, position in replay_positions.items()]
 
     # Not raised, as that would reconnect and replay an event that has been handled
     try:
-        with open('.replay_timestamp', 'w') as f:
-            f.write(timestamp)
+        # Not emptied first, so that a write that fails leaves the stored positions as they were
+        with open('.replay_timestamp', 'w', encoding='utf-8', opener=open_without_emptying) as f:
+            f.write(''.join(lines))
+            f.truncate()
     except OSError as err:
-        print('Could not store the replay timestamp: {}'.format(err), file=sys.stderr)
+        print('Could not store the replay timestamps: {}'.format(err), file=sys.stderr)
 
-async def subscribe(websocket):
-    events = list(map(lambda x: x.strip(), os.environ['EVENTS'].split(',')))
+async def subscribe(websocket, exit_on_failure=True):
+    # One request for each replay position, with every event type that has it
+    events_by_position = {}
+
+    for event in event_types():
+        events_by_position.setdefault(format_timestamp(replay_positions[event]), []).append(event)
+
+    for position, events in events_by_position.items():
+        await send_subscription(websocket, events, position, exit_on_failure)
+
+async def send_subscription(websocket, events, position, exit_on_failure):
     request_id = str(uuid.uuid4())
 
     request = {
@@ -195,13 +258,14 @@ async def subscribe(websocket):
         'method': 'subscribe',
         'params': {
             'events': events,
-            'from': load_replay_timestamp()
+            'from': position
         },
         'id': request_id
     }
 
     subscription_requests[request_id] = {
         'request': request,
+        'exit_on_failure': exit_on_failure,
         'timeout_task': asyncio.create_task(subscription_request_timeout(websocket, request_id))
     }
 
@@ -212,20 +276,28 @@ async def success(websocket, result, id):
     subscription_requests[id]['timeout_task'].cancel()
     del subscription_requests[id]
 
-    # Not before, as a file left by a refused subscription would override FROM on the next run
-    if replay_timestamp is not None:
-        store_replay_timestamp(replay_timestamp)
+    # So that a restart without FROM starts at the same time. Not before every request has succeeded, as
+    # a file left by a refused subscription would override FROM on the next run.
+    if not subscription_requests and not os.environ.get('FROM'):
+        store_replay_positions()
 
 async def failure(websocket, error, id):
     if id not in subscription_requests:
         print('Error from the server:', error, file=sys.stderr)
         return
 
-    print('Subscription request {} failed - exiting'.format(id))
+    # Subscribing again leaves the subscriptions as they were when it fails
+    exit_on_failure = subscription_requests[id]['exit_on_failure']
+
+    print('Subscription request {} failed - {}'.format(id, 'exiting' if exit_on_failure else 'trying again later'))
     print(error)
 
-    # Closes the connection on the way out
-    sys.exit()
+    if exit_on_failure:
+        # Closes the connection on the way out
+        sys.exit()
+
+    subscription_requests[id]['timeout_task'].cancel()
+    del subscription_requests[id]
 
 async def subscription_request_timeout(websocket, request_id):
     await asyncio.sleep(5)
