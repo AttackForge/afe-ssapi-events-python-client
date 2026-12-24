@@ -285,8 +285,9 @@ def load_replay():
         if timestamp is None:
             continue
 
-        if len(fields) == 1:
-            # Earlier versions stored only a timestamp, for all event types
+        if len(lines) == 1 and len(fields) == 1:
+            # Earlier versions stored only a timestamp, for all event types. After other lines, it is one that a
+            # failed write cut short.
             replay_positions.update(dict.fromkeys(event_types(), timestamp))
         elif len(fields) == 2:
             replay_positions[fields[1]] = timestamp
