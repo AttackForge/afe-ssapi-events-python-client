@@ -20,6 +20,10 @@ API_KEY = 'test-key'
 FROM = '2026-01-01T00:00:00.000Z'
 TIMEOUT = 15
 
+# An event, and where the replay starts once it is the latest one handled
+TIMESTAMP = '2026-01-02T03:04:05.678Z'
+REPLAY_FROM = '2026-01-02T02:54:05.678Z'
+
 class ClientTest(unittest.IsolatedAsyncioTestCase):
 
     # The client always connects using TLS, so create a throwaway certificate for it to trust
@@ -204,7 +208,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.wait_for_output('method: vulnerability-created')
         await websocket.close(code=1011)
 
-        expected = {'vulnerability-created': timestamp, 'vulnerability-updated': FROM}
+        expected = {'vulnerability-created': REPLAY_FROM, 'vulnerability-updated': FROM}
         _, positions = await self.accept_subscriptions(2)
         self.assertEqual(positions, expected)
 
@@ -215,6 +219,62 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.start_client()
         _, positions = await self.accept_subscriptions(3)
         self.assertEqual(positions, {**expected, 'project-created': self.env['FROM']})
+
+    async def test_receives_an_event_published_late_and_skips_the_handled_ones(self):
+        event = "print('handled', params.pop('id'))"
+        await self.start_client(event)
+        websocket, _ = await self.accept_subscription()
+
+        # The late event can share the timestamp of the last one, or have an earlier one
+        handled = [{'timestamp': TIMESTAMP, 'id': 'first'}, {'timestamp': REPLAY_FROM, 'id': 'at-the-start'}]
+        late = [{'timestamp': TIMESTAMP, 'id': 'equal'}, {'timestamp': '2026-01-02T02:54:05.679Z', 'id': 'earlier'}]
+
+        for params in handled:
+            await self.send(websocket, method='vulnerability-created', params=params)
+        await self.wait_for_output('handled at-the-start')
+
+        for restart, params in zip([False, True], late):
+            if restart:
+                await self.stop_client()
+                await self.start_client(event)
+            else:
+                await websocket.close(code=1011)
+
+            websocket, positions = await self.accept_subscriptions(2)
+            self.assertEqual(positions['vulnerability-created'], REPLAY_FROM)
+
+            for replayed in [handled[0], params]:
+                await self.send(websocket, method='vulnerability-created', params=replayed)
+
+            await self.wait_for_output('handled ' + params['id'])
+
+        self.assertEqual(self.output.count('handled first'), 1)
+
+    async def test_forgets_the_handled_events_that_are_not_replayed(self):
+        await self.start_client()
+        websocket, _ = await self.accept_subscription()
+
+        for timestamp in [TIMESTAMP, '2026-01-02T03:14:05.678Z']:
+            await self.send(websocket, method='vulnerability-created', params={'timestamp': timestamp})
+
+        # An answer to a heartbeat follows the storing of the events
+        await self.send(websocket, method='heartbeat', id='heartbeat-1')
+        await self.receive(websocket)
+
+        with open(os.path.join(self.directory, '.replay_timestamp')) as f:
+            lines = [line.split() for line in f]
+
+        self.assertEqual([line[0] for line in lines if len(line) == 2], [TIMESTAMP, FROM])
+        self.assertEqual([line[0] for line in lines if len(line) == 3], ['2026-01-02T03:14:05.678Z'])
+
+    async def test_handles_equal_events_without_a_timestamp(self):
+        await self.start_client()
+        websocket, _ = await self.accept_subscription()
+
+        for _ in range(2):
+            await self.send(websocket, method='vulnerability-created', params={'id': 'example'})
+
+        await self.wait_for_output('method: vulnerability-created', count=2)
 
     async def test_subscribes_again_at_an_interval(self):
         await self.start_client(replace={'RESUBSCRIBE_INTERVAL = 60 * 60': 'RESUBSCRIBE_INTERVAL = 0.5'})
@@ -251,7 +311,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await websocket.close(code=1011)
         _, subscription = await self.accept_subscription()
 
-        self.assertEqual(subscription['params']['from'], timestamp)
+        self.assertEqual(subscription['params']['from'], REPLAY_FROM)
 
     async def test_reconnects_after_a_normal_close(self):
         await self.start_client()
@@ -327,7 +387,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
 
         await websocket.close(code=1011)
         _, subscription = await self.accept_subscription()
-        self.assertEqual(subscription['params']['from'], timestamp)
+        self.assertEqual(subscription['params']['from'], REPLAY_FROM)
 
     async def test_replays_an_event_that_the_integration_code_failed_on(self):
         # The second is also what the client itself handles for a message that is not JSON
@@ -356,7 +416,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await websocket.close(code=1011)
         _, subscription = await self.accept_subscription()
 
-        self.assertEqual(subscription['params']['from'], timestamp)
+        self.assertEqual(subscription['params']['from'], REPLAY_FROM)
 
     async def test_replays_a_first_event_that_failed_when_there_is_no_from(self):
         del self.env['FROM']

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import asyncio
+import hashlib
 import json
 import os
 import signal
@@ -8,7 +9,7 @@ import sys
 import uuid
 import websockets
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from json.decoder import JSONDecodeError
 
 def notification(method, params):
@@ -25,6 +26,13 @@ subscription_requests = {}
 # Where the replay of each event type starts on the next subscribe. One position for all types would
 # lose events of a type that the server stops sending for a time, as the other types move it on.
 replay_positions = {}
+
+# How long before the latest event the replay starts, because the server can publish an event after
+# another with a later timestamp
+REPLAY_OVERLAP = timedelta(minutes=10)
+
+# For each event type, the hash and timestamp of every handled event that a replay would include
+handled_events = {}
 
 # Subscribing again, in seconds, restores event types that the server stopped sending while the user
 # had no access to them
@@ -56,7 +64,7 @@ async def connect():
         print('Environment variable EVENTS has no event types', file=sys.stderr)
         sys.exit(1)
 
-    load_replay_positions()
+    load_replay()
 
     port = 443
 
@@ -135,15 +143,7 @@ async def process(websocket, message):
                 if 'params' in payload:
                     params = payload['params']
 
-                notification(payload['method'], params)
-
-                # Only once the event is handled, so that one that fails is replayed
-                timestamp = params.get('timestamp') if isinstance(params, dict) else None
-                timestamp = parse_timestamp(timestamp)
-
-                if timestamp is not None:
-                    replay_positions[payload['method']] = timestamp
-                    store_replay_positions()
+                handle_event(payload['method'], params)
 
         elif 'result' in payload and 'id' in payload:
             await success(websocket, payload['result'], payload['id'])
@@ -151,6 +151,29 @@ async def process(websocket, message):
             await failure(websocket, payload['error'], payload['id'])
         else:
             print('unsupported message format', file=sys.stderr)
+
+def handle_event(method, params):
+    # Read first, because the integration code can change params
+    timestamp = parse_timestamp(params.get('timestamp') if isinstance(params, dict) else None)
+
+    # A replayed event has the same hash, unless the user's access to its fields changed. It is then handled
+    # again. Comparing only the timestamp and record could drop one of two changes in the same millisecond.
+    event_hash = hashlib.sha256(json.dumps([method, params], sort_keys=True).encode()).hexdigest()
+    handled = handled_events.setdefault(method, {})
+
+    if event_hash not in handled:
+        notification(method, params)
+
+    # Only once the event is handled, so that one that fails is replayed
+    if timestamp is not None:
+        # Never moves back here, because the events before the position are forgotten
+        position = timestamp - REPLAY_OVERLAP
+        position = max(position, replay_positions.get(method, position))
+
+        handled[event_hash] = timestamp
+        handled_events[method] = {key: time for key, time in handled.items() if time > position}
+        replay_positions[method] = position
+        store_replay()
 
 async def heartbeat(websocket):
     await asyncio.sleep(30 + 1)
@@ -181,7 +204,7 @@ def format_timestamp(timestamp):
     timestamp = timestamp.astimezone(timezone.utc).isoformat(timespec='milliseconds')
     return timestamp.replace('+00:00', 'Z')
 
-def load_replay_positions():
+def load_replay():
     try:
         with open('.replay_timestamp', 'r', encoding='utf-8') as f:
             lines = f.read().splitlines()
@@ -190,13 +213,19 @@ def load_replay_positions():
         lines = []
 
     for line in lines:
-        # A timestamp and an event type. Earlier versions stored only a timestamp, for all types.
-        timestamp, _, event = line.partition(' ')
-        position = parse_timestamp(timestamp)
+        fields = line.split()
+        timestamp = parse_timestamp(fields[0]) if fields else None
 
-        if position is not None:
-            for event in [event] if event else event_types():
-                replay_positions[event] = position
+        if timestamp is None:
+            continue
+
+        if len(fields) == 1:
+            # Earlier versions stored only a timestamp, for all event types
+            replay_positions.update(dict.fromkeys(event_types(), timestamp))
+        elif len(fields) == 2:
+            replay_positions[fields[1]] = timestamp
+        elif len(fields) == 3:
+            handled_events.setdefault(fields[2], {})[fields[1]] = timestamp
 
     if replay_positions:
         print('Loaded replay timestamps from storage:')
@@ -228,8 +257,13 @@ def load_replay_positions():
 def open_without_emptying(path, flags):
     return os.open(path, flags & ~os.O_TRUNC, 0o666)
 
-def store_replay_positions():
+def store_replay():
+    # The positions go first, because a write that is cut short loses the end
     lines = ['{} {}\n'.format(format_timestamp(position), event) for event, position in replay_positions.items()]
+
+    # So that a restarted client skips these too
+    for event, handled in handled_events.items():
+        lines += ['{} {} {}\n'.format(format_timestamp(time), key, event) for key, time in handled.items()]
 
     # Not raised, as that would reconnect and replay an event that has been handled
     try:
@@ -279,7 +313,7 @@ async def success(websocket, result, id):
     # So that a restart without FROM starts at the same time. Not before every request has succeeded, as
     # a file left by a refused subscription would override FROM on the next run.
     if not subscription_requests and not os.environ.get('FROM'):
-        store_replay_positions()
+        store_replay()
 
 async def failure(websocket, error, id):
     if id not in subscription_requests:

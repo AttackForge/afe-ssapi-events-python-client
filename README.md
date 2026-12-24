@@ -126,12 +126,17 @@ Your code will replace the following section within this file:
     # method contains the event type e.g. vulnerability-created
     # params contains the event body e.g. JSON object with timestamp & vulnerability details
 
-The client saves the timestamp of the last event of each type in `.replay_timestamp` after your code has handled it.
+The client saves a replay position for each event type in `.replay_timestamp` after your code has handled
+an event. It is ten minutes before the latest event handled, because events do not always arrive in the
+order of their timestamps. On the next connection the client receives the later events again, and skips
+those that your code has handled.
+
 If your code raises an exception, or the client stops while your code is running, the event is sent
-again on the next connection. Your code can therefore receive an event more than once. Catch the
+again on the next connection. Your code can therefore receive an event more than once, as it also can when
+your access to some of its fields changes before it is sent again. Catch the
 exceptions for events that you want to skip, otherwise the client will keep retrying them.
-An event is not sent again if your code has already handled another event of its type with the same or a
-later timestamp, so handle temporary failures, such as an unavailable ticketing system, in your code.
+An event is not sent again if your code has already handled another event of its type that is ten minutes
+or more later, so handle temporary failures, such as an unavailable ticketing system, in your code.
 
 To receive events from an earlier time, stop the client, delete `.replay_timestamp`, and start the
 client with the environment variable `FROM` set to that time e.g. `FROM="2026-01-01T00:00:00.000Z"`.
