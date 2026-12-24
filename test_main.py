@@ -79,11 +79,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
 
     # The client goes first: it writes to the directory and reconnects while it runs
     async def asyncTearDown(self):
-        if self.client is not None:
-            if self.client.returncode is None:
-                self.client.kill()
-            await self.client.wait()
-            await self.reader
+        await self.stop_client()
 
         self.server.close()
         await self.server.wait_closed()
@@ -182,12 +178,59 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(subscription['params']['from'], timestamp)
 
-    async def start_client(self):
+    async def test_replays_an_event_that_the_integration_code_failed_on(self):
+        # The second is also what the client itself handles for a message that is not JSON
+        for code in ["raise Exception('failed')", "json.loads('not json')"]:
+            with self.subTest(code):
+                await self.start_client(code)
+                websocket, _ = await self.accept_subscription()
+
+                params = {'timestamp': '2026-01-02T03:04:05.678Z'}
+                await self.send(websocket, method='vulnerability-created', params=params)
+                _, subscription = await self.accept_subscription()
+
+                self.assertEqual(subscription['params']['from'], FROM)
+                await self.stop_client()
+
+    async def test_replays_a_first_event_that_failed_when_there_is_no_from(self):
+        del self.env['FROM']
+        await self.start_client("raise Exception('failed')")
+        websocket, first = await self.accept_subscription()
+
+        params = {'timestamp': '2026-01-02T03:04:05.678Z'}
+        await self.send(websocket, method='vulnerability-created', params=params)
+        _, second = await self.accept_subscription()
+
+        self.assertEqual(second['params']['from'], first['params']['from'])
+
+    # Integration code, when given, replaces notification() in a copy of the client
+    async def start_client(self, integration=None):
+        main = MAIN
+
+        if integration is not None:
+            with open(MAIN, encoding='utf-8') as f:
+                source = f.read()
+
+            start = 'asyncio.run(main())'
+            self.assertEqual(source.count(start), 1)
+            replacement = 'def notification(method, params):\n    {}\n\n'.format(integration)
+
+            main = os.path.join(self.directory, 'main.py')
+            with open(main, 'w', encoding='utf-8') as f:
+                f.write(source.replace(start, replacement + start))
+
         self.client = await asyncio.create_subprocess_exec(
-            sys.executable, MAIN, cwd=self.directory, env=self.env,
+            sys.executable, main, cwd=self.directory, env=self.env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
         )
         self.reader = asyncio.create_task(self.read_output())
+
+    async def stop_client(self):
+        if self.client is not None:
+            if self.client.returncode is None:
+                self.client.kill()
+            await self.client.wait()
+            await self.reader
 
     async def read_output(self):
         while line := await self.client.stdout.readline():
