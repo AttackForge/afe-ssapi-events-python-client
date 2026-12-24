@@ -162,6 +162,12 @@ def handle_event(method, params):
     handled = handled_events.setdefault(method, {})
 
     if event_hash not in handled:
+        # The server sends only what is later than the position, so without this it would not send this event
+        # again if it fails
+        if timestamp is not None and method in replay_positions and timestamp <= replay_positions[method]:
+            replay_positions[method] = timestamp - timedelta(milliseconds=1)
+            store_replay()
+
         notification(method, params)
 
     # Only once the event is handled, so that one that fails is replayed
