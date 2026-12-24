@@ -57,7 +57,8 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
   until the event succeeds, because it can depend on one of another type. After each further failure,
   another of the other requests goes first. One failure can be temporary, and does not change the order.
 - **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`,
-  one at a time and in the order they arrive.
+  one at a time and in the order they arrive. The client accepts messages of up to 100 MiB, as the 1 MiB
+  that `websockets` allows by default would make a larger event close every connection that replays it.
 - **Failed events:** when `notification()` raises an exception, the client drops the connection, handles none
   of the events after it, and reconnects to replay it. The wait doubles with each further failure of the
   same event, from 1 second up to 1 minute.
