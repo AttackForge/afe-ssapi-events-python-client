@@ -347,7 +347,7 @@ def handle_event(connection, method, params):
     # worst, and none is lost
     if start != replay_positions[method]:
         replay_positions[method] = start
-        changes.append(position_line(method, start))
+        changes.append('position ' + position_line(method, start))
 
     # Skipping an event of a replay usually changes nothing
     if not replay_stored or (changes and not add_to_replay(changes)):
@@ -463,6 +463,11 @@ def load_replay():
 
     for line in lines:
         fields = line.split()
+        added_position = fields[:1] == ['position']
+
+        if added_position:
+            fields.pop(0)
+
         timestamp = parse_timestamp(fields[0]) if fields else None
 
         if timestamp is None:
@@ -471,8 +476,9 @@ def load_replay():
         if len(lines) == 1 and len(fields) == 1:
             # Earlier versions stored only a timestamp, for all event types
             replay_positions.update(dict.fromkeys(event_types(), timestamp))
-        elif len(fields) == 2:
-            # The last one of an event type applies
+        elif len(fields) == 2 and (added_position or not handled_events):
+            # The last one of an event type applies. Without the word, positions come first: after a handled event,
+            # it is what a failed write left of a longer line.
             replay_positions[fields[1]] = timestamp
         elif len(fields) == 3:
             handled_events.setdefault(fields[2], {})[fields[1]] = timestamp

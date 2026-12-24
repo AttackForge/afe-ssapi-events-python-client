@@ -498,8 +498,8 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
 
         # Two positions and a handled event, and the lines added since
         self.assertLessEqual(len(lines), 3 + 10)
-        positions = [line.split() for line in lines if len(line.split()) == 2]
-        self.assertEqual(dict((event, position) for position, event in positions), {
+        positions = [line.split()[-2:] for line in lines if len(line.split()) == 2 or line.startswith('position ')]
+        self.assertEqual({event: position for position, event in positions}, {
             'vulnerability-created': '2026-01-02T19:30:00.000Z', 'vulnerability-updated': FROM
         })
 
@@ -507,7 +507,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         # Longer than what replaces it, with a position at the end
         old = [(TIMESTAMP, 'hash-{}'.format(i), 'vulnerability-created') for i in range(20)]
         self.store((FROM, 'vulnerability-created'), (FROM, 'vulnerability-updated'), *old,
-            (TIMESTAMP, 'vulnerability-created'))
+            ('position', TIMESTAMP, 'vulnerability-created'))
 
         # Stops before it removes the rest of the older file
         await self.start_client(replace={'            f.truncate(': '            sys.exit()\n            f.truncate('})
@@ -518,6 +518,16 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.start_client()
         _, positions = await self.accept_subscriptions(2)
         self.assertEqual(positions['vulnerability-created'], '2026-01-02T02:59:59.999Z')
+
+    async def test_does_not_take_a_damaged_handled_event_for_a_position(self):
+        # The start of a line, joined to the end of an older one
+        self.store((REPLAY_FROM, 'vulnerability-created'), (REPLAY_FROM, 'vulnerability-updated'),
+            (TIMESTAMP, 'first-hash', 'vulnerability-created'), (TIMESTAMP, 'vulnerability-created'),
+            (TIMESTAMP, 'second-hash', 'vulnerability-created'))
+
+        await self.start_client()
+        _, subscription = await self.accept_subscription()
+        self.assertEqual(subscription['params']['from'], REPLAY_FROM)
 
     async def test_writes_the_whole_file_when_it_was_removed(self):
         await self.start_client()

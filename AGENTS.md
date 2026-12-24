@@ -93,8 +93,9 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
   timestamp and record ID instead could drop one of two changes to a record in the same millisecond.
 - **Stored positions:** `.replay_timestamp` in the working directory has a line with the position and name
   of each event type, then one with the timestamp, hash and event type of each handled event that a
-  replay would include. Each event handled after that adds its own line, and one with the position of its
-  type if that moved, so the last position of a type is the one that applies. Once as many lines were added
+  replay would include. Each event handled after that adds its own line, and one with the word `position`
+  and the position and name of its type if that moved, so the last position of a type is the one that
+  applies. Without that word, a position after a handled event is what a failed write left, and is ignored. Once as many lines were added
   as the file held, and at least 1000, the whole file is written again, without the events that a replay no
   longer includes. It is also written whole the first time in each run, when a position moves back, and
   when lines cannot be added. The file is overwritten without being emptied first, so a failed write keeps
