@@ -108,15 +108,20 @@ If your client is successfully subscribed to the events, you should see similar 
 	Subscribed to the following events: [ 'vulnerability-created', 'vulnerability-updated' ]
 
 After a restart there can be several of these lines, because event types with different replay positions
-are subscribed to separately. The client also subscribes again every hour, so that events resume after your
+are subscribed to separately. The client also reconnects every hour, so that events resume after your
 access to them was removed and then restored.
 
 If the connection is lost or cannot be made, the client prints the reason and tries again. It waits 1 second
 at first, and longer each time, up to 1 minute. If your API key is rejected, it waits 5 minutes.
 
-The client exits by itself only when trying again cannot help: a setting is not valid, your subscription is
-refused, your AttackForge licence does not include the Self-Service API, or your API key stops being valid
-while the client is connected. It does not restart itself, so use a process manager for long-running use.
+If your subscription is refused because of a temporary error, or because you have no access to any event
+(code `-32001`), the client tries again in the same way. It receives events once your access is given or
+restored, without a restart.
+
+The client exits by itself only when trying again cannot help: a setting is not valid, the subscription
+request is wrong, your AttackForge licence does not include the Self-Service API, or your API key stops being
+valid while the client is connected. It does not restart itself, so use a process manager for long-running
+use.
 
 Your client is now working and you will see new events output to the terminal as they are
 pushed from AttackForge.
@@ -134,13 +139,17 @@ an event. It is ten minutes before the latest event handled, because events do n
 order of their timestamps. On the next connection the client receives the later events again, and skips
 those that your code has handled.
 
-If your code raises an exception, or the client stops while your code is running, the event is sent
-again on the next connection. Catch the exceptions for events that you want to skip, otherwise the client
-will keep retrying them, waiting longer each time, up to 1 minute.
+If your code raises an exception, the client reconnects and receives that event again. Later events wait
+until it succeeds. The client waits 1 second before it reconnects, and twice as long after each further
+failure of that event, up to 1 minute. To skip an event that cannot be handled, catch the exception.
+
+After a reconnect or restart, the missed events of one type can arrive before those of another, so an update
+can arrive before the event that created the record. Raise an exception for such an update: from its second
+failure on, the client asks for the events of another type first each time it reconnects, until the update
+succeeds.
 
 Make sure that your code can handle an event twice. That happens when the client stops while your code is
-running, when your access to some of the fields of an event changes before it is sent again, or when your
-code fails on an event ten minutes or more older than the latest one handled.
+running, or when your access to some of the fields of an event changes before it is sent again.
 
 To receive events from an earlier time, stop the client, delete `.replay_timestamp`, and start the
 client with the environment variable `FROM` set to that time e.g. `FROM="2026-01-01T00:00:00.000Z"`.

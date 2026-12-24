@@ -6,6 +6,7 @@ import os
 import signal
 import ssl
 import sys
+import traceback
 import uuid
 import websockets
 import websockets.uri
@@ -22,11 +23,12 @@ def notification(method, params):
     # method contains the event type e.g. vulnerability-created
     # params contains the event body e.g. JSON object with timestamp & vulnerability details
 
-subscription_requests = {}
-
 # Where the replay of each event type starts on the next subscribe. One position for all types would
 # lose events of a type that the server stops sending for a time, as the other types move it on.
 replay_positions = {}
+
+# Whether .replay_timestamp holds the replay of every event type
+replay_stored = False
 
 # How long before the latest event the replay starts, because the server can publish an event after
 # another with a later timestamp
@@ -37,19 +39,68 @@ REPLAY_OVERLAP = timedelta(minutes=10)
 handled_events = {}
 REMEMBERED_EVENTS = 1000
 
-# Subscribing again, in seconds, restores event types that the server stopped sending while the user
-# had no access to them
-RESUBSCRIBE_INTERVAL = 60 * 60
+# How long connecting, and then an answer to a subscribe request, can take before the client connects again.
+# These and the times below are in seconds.
+CONNECT_TIMEOUT = 30
+SUBSCRIBE_TIMEOUT = 30
 
-# The wait before the next connection, in seconds. It doubles each time, up to the maximum, until a
-# connection lasts long enough to get a heartbeat.
-RECONNECT_DELAY = 1
-MAX_RECONNECT_DELAY = 60
-reconnect_delay = RECONNECT_DELAY
+# The server sends a heartbeat every 30 seconds
+HEARTBEAT_TIMEOUT = 30 + 1
+
+# Errors that can pass: an internal error, a server error, and no access to any event. Others mean that the
+# request itself is wrong.
+TEMPORARY_ERRORS = [-32603, -32000, -32001]
+
+# Reconnecting restores event types that the server stopped sending while the user had no access to them.
+# Subscribing again on the same connection would not end a replay under way, whose events would arrive twice.
+RECONNECT_INTERVAL = 60 * 60
+
+# The wait before trying again. It doubles with each failure in a row, up to the maximum.
+RETRY_DELAY = 1
+MAX_RETRY_DELAY = 60
 
 # The wait after a 401. The API key is probably not valid, but the server also sends this when it could not
 # read the key.
 UNAUTHORIZED_DELAY = 5 * 60
+
+# Connections in a row that failed, or ended before every subscribe request had an answer
+failed_connections = 0
+
+# Failures of each event since it last succeeded, by its hash, with the last to fail at the end. Counted for
+# each, because events of two types that both fail take turns.
+failures = {}
+
+class Connection:
+    def __init__(self, websocket):
+        self.websocket = websocket
+
+        # The subscribe requests without an answer, by their id
+        self.requests = {}
+
+        # Set once every subscribe request has an answer. Events wait for that, because integration code that
+        # blocks the client would use up the time for the answers still to come.
+        self.answered = False
+        self.waiting_events = []
+
+        # Set when an event failed, so that those after it wait for its replay
+        self.event_failed = False
+        self.retry_delay = 0
+
+        self.heartbeat_timeout = None
+        self.retries = []
+
+    # Ends the connection without waiting for the server, which can be gone. Messages that have already
+    # arrived are still received.
+    def drop(self, reason):
+        print(reason, file=sys.stderr)
+        self.websocket.transport.abort()
+
+    async def send(self, message):
+        try:
+            await self.websocket.send(json.dumps(message))
+        except websockets.ConnectionClosed:
+            # receive() gets the same error, after the messages that arrived before it
+            pass
 
 def signal_handler(signum, frame):
     sys.exit()
@@ -60,8 +111,11 @@ async def main():
 
     await connect()
 
+def retry_delay(count):
+    return min(RETRY_DELAY * 2 ** (count - 1), MAX_RETRY_DELAY)
+
 async def connect():
-    global reconnect_delay
+    global failed_connections
 
     if 'HOSTNAME' not in os.environ:
         print('Environment variable HOSTNAME is undefined', file=sys.stderr)
@@ -107,64 +161,76 @@ async def connect():
 
     # Ends only with sys.exit(): when the server refuses the client for good, or the client is told to stop
     while True:
-        reason = 'Connection closed'
+        connection = None
         status = None
         close_code = None
 
         try:
             async with websockets.connect(
-                uri, ping_interval=None, ping_timeout=None, ssl=ssl_context, additional_headers=headers
+                uri, open_timeout=CONNECT_TIMEOUT, ping_interval=None, ping_timeout=None, ssl=ssl_context,
+                additional_headers=headers
             ) as websocket:
-                await receive(websocket)
+                connection = Connection(websocket)
+                await receive(connection)
+        except websockets.ConnectionClosed as err:
+            reason = 'Connection closed: {}'.format(err)
+            close_code = err.rcvd.code if err.rcvd is not None else None
         except Exception as err:
             reason = 'Connection failed: {!r}'.format(err)
 
             if isinstance(err, websockets.InvalidStatus):
+                reason = 'Connection refused: {}'.format(err)
                 status = err.response.status_code
-            elif isinstance(err, websockets.ConnectionClosed) and err.rcvd is not None:
-                close_code = err.rcvd.code
 
         # The licence does not include the API, or, for 1008, the API key can also have stopped being valid
         if status == 403 or close_code == 1008:
             print('{} - exiting, as this has to be fixed first'.format(reason), file=sys.stderr)
             sys.exit(1)
 
+        delay = RETRY_DELAY
+
+        if connection is None or not connection.answered:
+            failed_connections += 1
+            delay = retry_delay(failed_connections)
+
+        if connection is not None:
+            delay = max(delay, connection.retry_delay)
+
         if status == 401:
             delay = UNAUTHORIZED_DELAY
             reason += ' - check the API key'
-        else:
-            delay = reconnect_delay
-            reconnect_delay = min(reconnect_delay * 2, MAX_RECONNECT_DELAY)
 
         print('{} - reconnecting in {} s'.format(reason, delay), file=sys.stderr)
         await asyncio.sleep(delay)
 
-async def receive(websocket):
-    global heartbeat_task
-    heartbeat_task = asyncio.create_task(heartbeat(websocket))
-    resubscribe_task = asyncio.create_task(resubscribe(websocket))
+# Ends with the exception that says why the connection closed
+async def receive(connection):
+    reconnect_timer = asyncio.get_running_loop().call_later(
+        RECONNECT_INTERVAL, connection.drop, 'Reconnecting to restore events that access was lost to'
+    )
 
     try:
-        await subscribe(websocket)
+        restart_heartbeat_timeout(connection)
+        await subscribe(connection)
 
-        async for message in websocket:
-            await process(websocket, message)
-
-            # A response can be behind events that take long to handle, so the wait for it starts again
-            for request_id, request in subscription_requests.items():
-                request['timeout_task'].cancel()
-                request['timeout_task'] = asyncio.create_task(subscription_request_timeout(websocket, request_id))
+        while True:
+            await process(connection, await connection.websocket.recv())
+    except websockets.ConnectionClosed:
+        # No answer can come any more
+        handle_waiting_events(connection)
+        raise
     finally:
         # These belong to this connection, not to the next one
-        heartbeat_task.cancel()
-        resubscribe_task.cancel()
+        reconnect_timer.cancel()
+        connection.heartbeat_timeout.cancel()
 
-        for request in subscription_requests.values():
-            request['timeout_task'].cancel()
+        for request in connection.requests.values():
+            request['timeout'].cancel()
 
-        subscription_requests.clear()
+        for retry in connection.retries:
+            retry.cancel()
 
-async def process(websocket, message):
+async def process(connection, message):
     # Only the parsing, as integration code can raise the same error
     try:
         payload = json.loads(message)
@@ -177,32 +243,40 @@ async def process(websocket, message):
         if 'method' in payload:
             if 'id' in payload:
                 if payload['method'] == 'heartbeat':
-                    await websocket.send(json.dumps({
+                    await connection.send({
                         'jsonrpc': '2.0',
                         'result': datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
                         'id': payload['id']
-                    }))
+                    })
 
-                    global heartbeat_task, reconnect_delay
-                    reconnect_delay = RECONNECT_DELAY
-                    heartbeat_task.cancel()
-                    heartbeat_task = asyncio.create_task(heartbeat(websocket))
+                    restart_heartbeat_timeout(connection)
             else:
                 params = None
 
                 if 'params' in payload:
                     params = payload['params']
 
-                handle_event(payload['method'], params)
+                if connection.answered:
+                    handle_event(connection, payload['method'], params)
+                else:
+                    connection.waiting_events.append((payload['method'], params))
 
         elif 'result' in payload and 'id' in payload:
-            await success(websocket, payload['result'], payload['id'])
+            success(connection, payload['result'], payload['id'])
         elif 'error' in payload and 'id' in payload:
-            await failure(websocket, payload['error'], payload['id'])
+            failure(connection, payload['error'], payload['id'])
         else:
             print('unsupported message format', file=sys.stderr)
 
-def handle_event(method, params):
+def handle_waiting_events(connection):
+    for method, params in connection.waiting_events:
+        handle_event(connection, method, params)
+
+    connection.waiting_events.clear()
+
+def handle_event(connection, method, params):
+    global replay_stored
+
     # Read first, because the integration code can change params
     timestamp = parse_timestamp(params.get('timestamp') if isinstance(params, dict) else None)
 
@@ -210,45 +284,100 @@ def handle_event(method, params):
     # again. Comparing only the timestamp and record could drop one of two changes in the same millisecond.
     event_hash = hashlib.sha256(json.dumps([method, params], sort_keys=True).encode()).hexdigest()
     handled = handled_events.setdefault(method, {})
-    position = replay_positions.get(method)
+    position = replay_positions.setdefault(method, datetime.now(timezone.utc))
+
+    # The server sends only what is later than the position, so move it to before this event until it is handled
+    if timestamp is not None and timestamp <= position and event_hash not in handled:
+        start = timestamp - timedelta(milliseconds=1)
+
+        # The first event shows that the replay started too late, so others before it can still arrive, and the
+        # position stays there. Those from before FROM are not wanted.
+        if not handled:
+            earliest = timestamp - REPLAY_OVERLAP
+            start = min(start, max(earliest, replay_from() or earliest))
+            position = start
+
+        replay_positions[method] = start
+        replay_stored = False
+
+    # Also before the first event, so that a client that stops while it is handled replays it
+    if not replay_stored:
+        store_replay()
+
+    # An earlier event failed, so this one is replayed after it
+    if connection.event_failed:
+        return
+
+    if event_hash not in handled and not notify(connection, method, params, event_hash, timestamp):
+        return
+
+    # The server finds the events to replay by their timestamp, so it does not send one without it again
+    if timestamp is None:
+        return
+
+    # This does not pass events still to be replayed, because the server holds back new events until a replay
+    # ends. Not past the present time, or one event with a wrong timestamp would lose the later ones. Never
+    # before where it was, because the events before that can be forgotten.
+    start = max(position, min(timestamp, datetime.now(timezone.utc)) - REPLAY_OVERLAP)
+
+    if start != replay_positions[method]:
+        replay_positions[method] = start
+        replay_stored = False
 
     if event_hash not in handled:
-        # The server sends only what is later than the position, so without this it would not send this event
-        # again if it fails
-        if timestamp is not None and position is not None and timestamp <= position:
-            replay_positions[method] = timestamp - timedelta(milliseconds=1)
-            store_replay()
-
-        notification(method, params)
-
-    # Only once the event is handled, so that one that fails is replayed. This does not pass events still to be
-    # replayed, because the server sends a replay oldest first and holds back new events until it ends.
-    if timestamp is not None:
-        # Never before where it was, because the events before that can be forgotten
-        start = timestamp - REPLAY_OVERLAP
-        start = start if position is None else max(start, position)
-
-        # Nothing to store, which is so for most events of a replay
-        if event_hash in handled and start == position:
-            return
-
         handled[event_hash] = timestamp
-        replay_positions[method] = start
+        replay_stored = False
 
         for key in list(handled)[:-REMEMBERED_EVENTS]:
             if handled[key] <= start:
                 del handled[key]
 
+    # Skipping an event of a replay usually changes nothing
+    if not replay_stored:
         store_replay()
 
-async def heartbeat(websocket):
-    await asyncio.sleep(30 + 1)
-    await websocket.close()
+# Returns whether the integration code handled the event. If not, the connection is dropped to replay it.
+def notify(connection, method, params, event_hash, timestamp):
+    loop = asyncio.get_running_loop()
+    started = loop.time()
 
-async def resubscribe(websocket):
-    while True:
-        await asyncio.sleep(RESUBSCRIBE_INTERVAL)
-        await subscribe(websocket, exit_on_failure=False)
+    try:
+        notification(method, params)
+    except Exception:
+        # Added again, so that it is at the end
+        count = failures.pop(event_hash, {'count': 0})['count'] + 1
+        failures[event_hash] = {'method': method, 'timestamp': timestamp, 'count': count}
+
+        traceback.print_exc()
+        connection.event_failed = True
+        connection.retry_delay = retry_delay(count)
+        connection.drop('Error handling event - reconnecting to replay it')
+        return False
+
+    # Also those of earlier events of the type. They came before this one in the replay, so they no longer
+    # fail, but can have another hash than when they did.
+    for key, failed in list(failures.items()):
+        if failed['method'] == method and (
+            timestamp is None or failed['timestamp'] is None or failed['timestamp'] <= timestamp
+        ):
+            del failures[key]
+
+    # An answer cannot be received while the integration code blocks the client, so that time does not count
+    for request_id, request in connection.requests.items():
+        request['timeout'].cancel()
+        request['timeout'] = loop.call_at(
+            request['timeout'].when() + loop.time() - started, subscribe_timed_out, connection, request_id
+        )
+
+    return True
+
+def restart_heartbeat_timeout(connection):
+    if connection.heartbeat_timeout is not None:
+        connection.heartbeat_timeout.cancel()
+
+    connection.heartbeat_timeout = asyncio.get_running_loop().call_later(
+        HEARTBEAT_TIMEOUT, connection.drop, 'No heartbeat from the server'
+    )
 
 def event_types():
     events = [event.strip() for event in os.environ['EVENTS'].split(',')]
@@ -270,7 +399,26 @@ def format_timestamp(timestamp):
     timestamp = timestamp.astimezone(timezone.utc).isoformat(timespec='milliseconds')
     return timestamp.replace('+00:00', 'Z')
 
+# Returns None when FROM is not set
+def replay_from():
+    if not os.environ.get('FROM'):
+        return None
+
+    timestamp = parse_timestamp(os.environ['FROM'])
+
+    if timestamp is None:
+        print('Environment variable FROM is not a timestamp such as 2026-01-01T00:00:00.000Z', file=sys.stderr)
+        sys.exit(1)
+
+    return timestamp
+
 def load_replay():
+    global replay_stored
+    now = datetime.now(timezone.utc)
+
+    # Also when it is not needed, so that a wrong value does not go unnoticed until it is
+    start = replay_from()
+
     try:
         with open('.replay_timestamp', 'r', encoding='utf-8') as f:
             lines = f.read().splitlines()
@@ -289,10 +437,17 @@ def load_replay():
             # Earlier versions stored only a timestamp, for all event types. After other lines, it is one that a
             # failed write cut short.
             replay_positions.update(dict.fromkeys(event_types(), timestamp))
-        elif len(fields) == 2:
+        elif len(fields) == 2 and not handled_events:
+            # Positions come first. After a handled event, it is what a failed write left of a longer line.
             replay_positions[fields[1]] = timestamp
         elif len(fields) == 3:
             handled_events.setdefault(fields[2], {})[fields[1]] = timestamp
+
+    # A position that comes from a handled event is right, even when it is later than now: the clock of the client
+    # is then behind. Any other would miss the events until then.
+    for event, position in replay_positions.items():
+        if event not in handled_events:
+            replay_positions[event] = min(position, now)
 
     if replay_positions:
         print('Loaded replay timestamps from storage:')
@@ -305,18 +460,14 @@ def load_replay():
     missing = [event for event in event_types() if event not in replay_positions]
 
     if not missing:
+        replay_stored = True
         return
 
-    # Earlier than now, because the clock of the server can be behind
-    start = datetime.now(timezone.utc) - REPLAY_OVERLAP
-
-    if os.environ.get('FROM'):
-        start = parse_timestamp(os.environ['FROM'])
-
-        if start is None:
-            print('Environment variable FROM is not a timestamp such as 2026-01-01T00:00:00.000Z', file=sys.stderr)
-            sys.exit(1)
-
+    if start is None:
+        # Earlier than now, because the clock of the server can be behind
+        start = now - REPLAY_OVERLAP
+    else:
+        start = min(start, now)
         print('Loaded replay timestamp from environment: {}'.format(os.environ['FROM']))
 
     for event in missing:
@@ -326,6 +477,8 @@ def open_without_emptying(path, flags):
     return os.open(path, flags & ~os.O_TRUNC, 0o666)
 
 def store_replay():
+    global replay_stored
+
     # The positions go first, because a write that is cut short loses the end
     lines = ['{} {}\n'.format(format_timestamp(position), event) for event, position in replay_positions.items()]
 
@@ -341,24 +494,49 @@ def store_replay():
         with open('.replay_timestamp', 'w', encoding='utf-8', opener=open_without_emptying) as f:
             f.write(''.join(lines))
             f.truncate()
+
+        replay_stored = True
     except OSError as err:
+        replay_stored = False
         print('Could not store the replay timestamps: {}'.format(err), file=sys.stderr)
 
-async def subscribe(websocket, exit_on_failure=True):
+async def subscribe(connection):
+    # An event that keeps failing can depend on one of another type, so its type gets a request of its own, sent
+    # last. Not after one failure, which can be temporary: events that depend on it would then go first.
+    failing = None
+
+    for failed in failures.values():
+        if failed['count'] > 1 and failed['method'] in event_types():
+            failing = failed
+
     # One request for each replay position, with every event type that has it. The server leaves an event type
     # without access out of its answer. It refuses a request for that only when the user has access to none.
     events_by_position = {}
 
     for event in event_types():
-        events_by_position.setdefault(format_timestamp(replay_positions[event]), []).append(event)
+        if failing is None or event != failing['method']:
+            events_by_position.setdefault(format_timestamp(replay_positions[event]), []).append(event)
 
-    for position, events in events_by_position.items():
-        await send_subscription(websocket, events, position, exit_on_failure)
+    requests = list(events_by_position.items())
 
-async def send_subscription(websocket, events, position, exit_on_failure):
+    if failing is not None:
+        # The server sends the replay of the first request by itself, and merges those of the others in the
+        # order of their timestamps. So another of the other requests goes first after each failure.
+        first = (failing['count'] - 2) % max(len(requests), 1)
+        requests = requests[first:] + requests[:first]
+        requests.append((format_timestamp(replay_positions[failing['method']]), [failing['method']]))
+
+    for position, events in requests:
+        await send_subscription(connection, events, position)
+
+async def send_subscription(connection, events, position, attempt=1):
     request_id = str(uuid.uuid4())
 
-    request = {
+    # The server answers without waiting for a replay to end, so a long one does not use up this time
+    timeout = asyncio.get_running_loop().call_later(SUBSCRIBE_TIMEOUT, subscribe_timed_out, connection, request_id)
+    connection.requests[request_id] = { 'events': events, 'from': position, 'attempt': attempt, 'timeout': timeout }
+
+    await connection.send({
         'jsonrpc': '2.0',
         'method': 'subscribe',
         'params': {
@@ -366,52 +544,60 @@ async def send_subscription(websocket, events, position, exit_on_failure):
             'from': position
         },
         'id': request_id
-    }
+    })
 
-    subscription_requests[request_id] = {
-        'request': request,
-        'exit_on_failure': exit_on_failure,
-        'timeout_task': asyncio.create_task(subscription_request_timeout(websocket, request_id))
-    }
+def subscribe_timed_out(connection, request_id):
+    connection.drop('Subscription request {} timed out'.format(request_id))
 
-    await websocket.send(json.dumps(request))
-
-async def success(websocket, result, id):
-    # After the request has timed out, while the connection closes
-    if id not in subscription_requests:
+def success(connection, result, id):
+    # Not a request of this connection
+    if id not in connection.requests:
         return
 
     print('Subscribed to the following events:', result)
-    subscription_requests[id]['timeout_task'].cancel()
-    del subscription_requests[id]
 
-    # So that a restart without FROM starts at the same time. Not before every request has succeeded, as
-    # a file left by a refused subscription would override FROM on the next run.
-    if not subscription_requests and not os.environ.get('FROM'):
+    # So that a restart without FROM starts at the same time. Not before a request has succeeded, as a file left
+    # by a refused subscription would override FROM on the next run.
+    if not replay_stored and not os.environ.get('FROM'):
         store_replay()
 
-async def failure(websocket, error, id):
-    if id not in subscription_requests:
+    end_request(connection, id)
+
+def failure(connection, error, id):
+    if id not in connection.requests:
         print('Error from the server:', error, file=sys.stderr)
         return
 
-    # Subscribing again leaves the subscriptions as they were when it fails
-    exit_on_failure = subscription_requests[id]['exit_on_failure']
+    print('Subscription request {} failed'.format(id), file=sys.stderr)
+    print(error, file=sys.stderr)
 
-    print('Subscription request {} failed - {}'.format(id, 'exiting' if exit_on_failure else 'trying again later'))
-    print(error)
+    if not isinstance(error, dict) or error.get('code') not in TEMPORARY_ERRORS:
+        print('The request is wrong - exiting', file=sys.stderr)
 
-    if exit_on_failure:
         # Closes the connection on the way out
-        sys.exit()
+        sys.exit(1)
 
-    subscription_requests[id]['timeout_task'].cancel()
-    del subscription_requests[id]
+    # The connection stays open, and heartbeats keep arriving, so nothing else shows that there is no subscription
+    request = connection.requests[id]
+    delay = retry_delay(request['attempt'])
+    print('Trying again in {} s'.format(delay), file=sys.stderr)
+    connection.retries.append(asyncio.create_task(retry_subscription(connection, request, delay)))
 
-async def subscription_request_timeout(websocket, request_id):
-    await asyncio.sleep(5)
-    print('Subscription request {} timed out - reconnecting'.format(request_id))
-    del subscription_requests[request_id]
-    await websocket.close()
+    # Counts as answered, so that events of the types already subscribed to do not wait for this one
+    end_request(connection, id)
+
+async def retry_subscription(connection, request, delay):
+    await asyncio.sleep(delay)
+    await send_subscription(connection, request['events'], request['from'], request['attempt'] + 1)
+
+def end_request(connection, id):
+    global failed_connections
+
+    connection.requests.pop(id)['timeout'].cancel()
+
+    if not connection.requests and not connection.answered:
+        connection.answered = True
+        failed_connections = 0
+        handle_waiting_events(connection)
 
 asyncio.run(main())
