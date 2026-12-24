@@ -7,6 +7,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from datetime import datetime, timedelta, timezone
@@ -23,6 +24,21 @@ TIMEOUT = 15
 # An event, and where the replay starts once it is the latest one handled
 TIMESTAMP = '2026-01-02T03:04:05.678Z'
 REPLAY_FROM = '2026-01-02T02:54:05.678Z'
+
+# Shorter waits before the client tries again
+FAST = {'\nRETRY_DELAY = 1\n': '\nRETRY_DELAY = 0.25\n', 'MAX_RETRY_DELAY = 60': 'MAX_RETRY_DELAY = 0.5'}
+
+# Integration code that fails for the events that fail_for() lists
+FAILS_WHILE_LISTED = """
+    with open('failing') as f:
+        if params['id'] in f.read().split():
+            raise Exception('failed')
+
+    print('handled', params['id'])""".strip()
+
+# The format of the server
+def timestamp_of(time):
+    return time.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
 
 class ClientTest(unittest.IsolatedAsyncioTestCase):
 
@@ -46,6 +62,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         # The client stores .replay_timestamp in its working directory
         self.directory = tempfile.mkdtemp(prefix='ssapi-events-')
+        self.path = os.path.join(self.directory, '.replay_timestamp')
         self.addCleanup(shutil.rmtree, self.directory)
 
         self.connections = asyncio.Queue()
@@ -126,18 +143,65 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
 
         await self.wait_for_output('Subscribed to the following events:')
 
-    async def test_exits_when_the_subscription_is_refused(self):
+    async def test_exits_when_the_subscription_request_is_wrong(self):
         await self.start_client()
         websocket = await self.wait_for(self.connections.get())
         subscription = await self.receive(websocket)
 
-        await self.send(websocket, id=subscription['id'], error={'code': -32000, 'message': 'refused'})
-
-        # Not wait_for() of this class, which fails when the client exits
-        await asyncio.wait_for(self.client.wait(), TIMEOUT)
-        await self.reader
-        self.assertEqual(self.client.returncode, 0)
+        await self.refuse(websocket, subscription, -32602)
+        await self.wait_for_exit(1)
         self.assertIn('Subscription request {} failed'.format(subscription['id']), self.output)
+
+    async def test_subscribes_again_on_the_same_connection_when_it_is_refused(self):
+        await self.start_client()
+        websocket = await self.wait_for(self.connections.get())
+        first = await self.receive(websocket)
+
+        for code, delay in [(-32001, 1), (-32603, 2)]:
+            refused = time.monotonic()
+            await self.refuse(websocket, first, code)
+            subscription = await self.receive(websocket)
+            self.assertGreaterEqual(time.monotonic() - refused, delay - 0.05)
+            self.assertLess(time.monotonic() - refused, delay + 0.9)
+            self.assertEqual(subscription['params'], first['params'])
+            first = subscription
+
+        await self.answer(websocket, first)
+        await self.send(websocket, method='vulnerability-created', params={'timestamp': TIMESTAMP})
+        await self.wait_for_output('method: vulnerability-created')
+        self.assertTrue(self.connections.empty())
+
+    async def test_handles_the_events_of_one_subscription_while_another_is_refused(self):
+        self.store((FROM, 'vulnerability-created'), (REPLAY_FROM, 'vulnerability-updated'))
+        await self.start_client(replace=FAST)
+        websocket, requests = await self.receive_subscriptions(2)
+
+        await self.answer(websocket, requests[0])
+        await self.refuse(websocket, requests[1], -32000)
+        await self.send(websocket, method='vulnerability-created', params={'timestamp': TIMESTAMP})
+        await self.wait_for_output('method: vulnerability-created')
+
+        for _ in range(3):
+            request = await self.receive(websocket)
+            self.assertEqual(request['params'], requests[1]['params'])
+            await self.refuse(websocket, request, -32000)
+
+    async def test_handles_no_event_before_every_subscription_is_answered(self):
+        self.store((FROM, 'vulnerability-created'), (REPLAY_FROM, 'vulnerability-updated'))
+        await self.start_client()
+        websocket, requests = await self.receive_subscriptions(2)
+
+        await self.answer(websocket, requests[0])
+        await self.send(websocket, method='vulnerability-created', params={'timestamp': TIMESTAMP})
+
+        # The client has received the event once it answers
+        await self.answer_heartbeat(websocket)
+        self.assertNotIn('method:', self.output)
+
+        await self.answer(websocket, requests[1])
+        await self.wait_for_output('method: vulnerability-created')
+        self.assertEqual(self.output.count('Subscribed to'), 2)
+        self.assertLess(self.output.rindex('Subscribed to'), self.output.index('method:'))
 
     async def test_continues_after_an_error_that_is_not_about_the_subscription(self):
         await self.start_client()
@@ -149,26 +213,33 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.send(websocket, method='heartbeat', id='heartbeat-1')
         self.assertEqual((await self.receive(websocket))['id'], 'heartbeat-1')
 
-    # Takes the 5 seconds that the client waits for a response
     async def test_reconnects_when_the_subscription_gets_no_response(self):
-        await self.start_client()
-        websocket = await self.wait_for(self.connections.get())
-        subscription = await self.receive(websocket)
+        await self.start_client(replace={'SUBSCRIBE_TIMEOUT = 30': 'SUBSCRIBE_TIMEOUT = 0.5'})
+
+        for delay in [1, 2]:
+            websocket = await self.wait_for(self.connections.get())
+            subscription = await self.receive(websocket)
+            await self.wait_for_output('Subscription request {} timed out'.format(subscription['id']))
+            await self.wait_for_output('reconnecting in {} s\n'.format(delay))
 
         await self.accept_subscription()
-        self.assertIn('Subscription request {} timed out'.format(subscription['id']), self.output)
 
-    async def test_waits_for_a_response_that_is_behind_events(self):
-        await self.start_client(replace={'asyncio.sleep(5)': 'asyncio.sleep(1)'})
-        websocket = await self.wait_for(self.connections.get())
-        subscription = await self.receive(websocket)
+    async def test_does_not_count_the_time_that_events_take_towards_a_response(self):
+        self.store((FROM, 'vulnerability-created'), (REPLAY_FROM, 'vulnerability-updated'))
+        await self.start_client("import time; print('started'); time.sleep(1); print('handled')", replace={
+            **FAST, 'SUBSCRIBE_TIMEOUT = 30': 'SUBSCRIBE_TIMEOUT = 0.7'
+        })
+        websocket, requests = await self.receive_subscriptions(2)
+        await self.answer(websocket, requests[0])
+        await self.refuse(websocket, requests[1], -32000)
+        request = await self.receive(websocket)
 
-        for _ in range(5):
-            await self.send(websocket, method='vulnerability-created', params={})
-            await asyncio.sleep(0.3)
-
-        await self.send(websocket, result=subscription['params']['events'], id=subscription['id'])
-        await self.wait_for_output('Subscribed to the following events:')
+        # The answer comes while the client is blocked
+        await self.send(websocket, method='vulnerability-created', params={'timestamp': TIMESTAMP})
+        await self.wait_for_output('started')
+        await self.answer(websocket, request)
+        await self.wait_for_output('Subscribed to the following events:', count=2)
+        self.assertIn('handled', self.output)
         self.assertNotIn('timed out', self.output)
 
     async def test_continues_after_a_response_to_an_unknown_request(self):
@@ -360,18 +431,20 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
 
         await self.wait_for_output('method: vulnerability-created', count=2)
 
-    async def test_subscribes_again_at_an_interval(self):
-        await self.start_client(replace={'RESUBSCRIBE_INTERVAL = 60 * 60': 'RESUBSCRIBE_INTERVAL = 0.5'})
+    async def test_reconnects_at_an_interval(self):
+        await self.start_client(replace={'RECONNECT_INTERVAL = 60 * 60': 'RECONNECT_INTERVAL = 0.7'})
         websocket, _ = await self.accept_subscription()
+        event = {'timestamp': TIMESTAMP, 'id': 'first'}
+        await self.send(websocket, method='vulnerability-created', params=event)
 
-        # The client stays connected when it is refused
-        subscription = await self.receive(websocket)
-        self.assertEqual(subscription['params']['from'], FROM)
-        await self.send(websocket, id=subscription['id'], error={'code': -32001, 'message': 'refused'})
-        await self.wait_for_output('Subscription request {} failed - trying again later'.format(subscription['id']))
+        websocket, positions = await self.accept_subscriptions(2)
+        self.assertEqual(positions['vulnerability-created'], REPLAY_FROM)
 
-        subscription = await self.receive(websocket)
-        self.assertEqual(subscription['method'], 'subscribe')
+        for params in [event, {**event, 'id': 'second'}]:
+            await self.send(websocket, method='vulnerability-created', params=params)
+
+        await self.wait_for_output('"id": "second"')
+        self.assertEqual(self.output.count('"id": "first"'), 1)
 
     async def test_replays_from_the_environment_when_the_stored_timestamp_is_invalid(self):
         for content in ['', '2026-01-02T03:04']:
@@ -417,30 +490,66 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             await self.wait_for_output('Connection failed', count=2)
 
             await self.start_server(port)
-            websocket, _ = await self.accept_subscription()
-
-            # So that the wait before the next connection is short again
-            await self.send(websocket, method='heartbeat', id='heartbeat-1')
-            await self.receive(websocket)
+            await self.accept_subscription()
             await self.stop_server()
 
-    async def test_waits_longer_after_each_connection_until_a_heartbeat(self):
-        await self.start_client(replace={
-            '\nRECONNECT_DELAY = 1\n': '\nRECONNECT_DELAY = 0.25\n',
-            'MAX_RECONNECT_DELAY = 60': 'MAX_RECONNECT_DELAY = 0.5'
-        })
+    async def test_waits_longer_after_each_failure_until_a_connection_works(self):
+        self.reject_with = 503
+        await self.start_client(replace=FAST)
 
         # The last is the longest wait
         for delay, count in [(0.25, 1), (0.5, 1), (0.5, 2)]:
-            websocket, _ = await self.accept_subscription()
-            await websocket.close(code=1011)
             await self.wait_for_output('reconnecting in {} s\n'.format(delay), count=count)
 
+        self.reject_with = None
         websocket, _ = await self.accept_subscription()
-        await self.send(websocket, method='heartbeat', id='heartbeat-1')
-        await self.receive(websocket)
+        await self.wait_for_output('Subscribed to')
+
+        # The first is after the connection that worked, the second after one that failed
+        self.reject_with = 503
         await websocket.close(code=1011)
-        await self.wait_for_output('reconnecting in 0.25 s\n', count=2)
+        await self.wait_for_output('reconnecting in 0.25 s\n', count=3)
+
+    async def test_waits_longer_when_the_connection_closes_before_the_answer(self):
+        await self.start_client(replace=FAST)
+
+        for delay in [0.25, 0.5]:
+            websocket = await self.wait_for(self.connections.get())
+            await self.receive(websocket)
+            await websocket.close(code=1011)
+            await self.wait_for_output('reconnecting in {} s\n'.format(delay))
+
+    async def test_connects_again_when_the_handshake_does_not_complete(self):
+        port = self.server.sockets[0].getsockname()[1]
+        await self.stop_server()
+        attempts = asyncio.Queue()
+
+        async def ignore(reader, writer):
+            attempts.put_nowait(writer)
+            await reader.read()
+            writer.close()
+
+        server = await asyncio.start_server(ignore, '127.0.0.1', port)
+        try:
+            await self.start_client(replace={**FAST, 'CONNECT_TIMEOUT = 30': 'CONNECT_TIMEOUT = 0.5'})
+            await self.wait_for(attempts.get())
+            await self.wait_for(attempts.get())
+            self.assertIn('Connection failed: TimeoutError', self.output)
+        finally:
+            await self.stop_client()
+            server.close()
+
+    async def test_reconnects_without_a_heartbeat(self):
+        await self.start_client(replace={**FAST, 'HEARTBEAT_TIMEOUT = 30 + 1': 'HEARTBEAT_TIMEOUT = 0.6'})
+        websocket, _ = await self.accept_subscription()
+
+        for _ in range(3):
+            await asyncio.sleep(0.4)
+            await self.answer_heartbeat(websocket)
+
+        self.assertNotIn('No heartbeat', self.output)
+        await self.accept_subscription()
+        self.assertIn('No heartbeat', self.output)
 
     async def test_waits_long_after_the_api_key_is_rejected(self):
         self.reject_with = 401
@@ -449,20 +558,27 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.wait_for_output('check the API key - reconnecting in 300 s')
         self.assertIsNone(self.client.returncode)
 
-    async def test_exits_when_the_server_refuses_the_client_for_good(self):
-        with self.subTest('403'):
-            self.reject_with = 403
-            await self.start_client()
-            await asyncio.wait_for(self.client.wait(), TIMEOUT)
-            self.assertEqual(self.client.returncode, 1)
+    async def test_exits_when_the_server_refuses_the_connection_with_403(self):
+        self.reject_with = 403
+        await self.start_client()
+        await self.wait_for_exit(1)
+        self.assertIn('HTTP 403', self.output)
 
-        with self.subTest('1008'):
-            self.reject_with = None
-            await self.start_client()
-            websocket, _ = await self.accept_subscription()
-            await websocket.close(code=1008)
-            await asyncio.wait_for(self.client.wait(), TIMEOUT)
-            self.assertEqual(self.client.returncode, 1)
+    async def test_exits_after_the_events_received_before_a_close_with_1008(self):
+        await self.start_client("import time; print('started'); time.sleep(0.5); print('handled')")
+        websocket, _ = await self.accept_subscription()
+
+        await self.send(websocket, method='vulnerability-created', params={'timestamp': TIMESTAMP, 'id': 1})
+        await self.wait_for_output('started')
+
+        # The client cannot answer the heartbeat, as the connection is closed once it gets to it
+        await self.send(websocket, method='heartbeat', id='heartbeat-1')
+        await self.send(websocket, method='vulnerability-created', params={'timestamp': TIMESTAMP, 'id': 2})
+        await websocket.close(code=1008, reason='key revoked')
+
+        await self.wait_for_exit(1)
+        self.assertIn('started\nhandled\nstarted\nhandled\n', self.output)
+        self.assertIn('key revoked', self.output)
 
     @unittest.skipIf(sys.platform == 'win32', 'Windows ends the process without a signal')
     async def test_exits_on_a_signal(self):
@@ -609,31 +725,226 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(age, timedelta(minutes=10))
         self.assertLess(age, timedelta(minutes=11))
 
-    async def test_replays_a_first_event_that_failed_when_there_is_no_from(self):
+    async def test_starts_at_the_same_time_after_a_restart_without_from(self):
         del self.env['FROM']
-        await self.start_client("raise Exception('failed')")
-        websocket, first = await self.accept_subscription()
+        await self.start_client()
+        _, first = await self.accept_subscription()
+        await self.wait_for_output('Subscribed to')
+        await self.stop_client()
 
-        # Later than the time the client starts at
-        params = {'timestamp': '2999-01-02T03:04:05.678Z'}
-        await self.send(websocket, method='vulnerability-created', params=params)
+        await self.start_client()
         _, second = await self.accept_subscription()
-
         self.assertEqual(second['params']['from'], first['params']['from'])
 
-        # Also after a restart
-        await self.stop_client()
+    async def test_starts_ten_minutes_before_a_first_event_that_is_earlier(self):
+        now = datetime.now(timezone.utc)
+        early = now - timedelta(minutes=30)
+        from_ = now - timedelta(minutes=25)
+
+        # Not before FROM, unless the event itself is
+        for name, start, event, position in [
+            ('without FROM', None, early, early - timedelta(minutes=10)),
+            ('before FROM', from_, from_ - timedelta(milliseconds=100), from_ - timedelta(milliseconds=101))
+        ]:
+            with self.subTest(name):
+                self.env.pop('FROM', None)
+                if start is not None:
+                    self.env['FROM'] = timestamp_of(start)
+
+                await self.start_client()
+                websocket, _ = await self.accept_subscription()
+                params = {'timestamp': timestamp_of(event)}
+                await self.send(websocket, method='vulnerability-created', params=params)
+                await self.wait_for_output('method: vulnerability-created')
+                await websocket.close(code=1011)
+
+                _, positions = await self.accept_subscriptions(2)
+                self.assertEqual(positions['vulnerability-created'], timestamp_of(position))
+                await self.stop_client()
+                self.output = ''
+                os.remove(self.path)
+
+    async def test_does_not_move_the_position_past_the_present_time(self):
         await self.start_client()
-        _, third = await self.accept_subscription()
-        self.assertEqual(third['params']['from'], first['params']['from'])
+        websocket, _ = await self.accept_subscription()
+        now = datetime.now(timezone.utc)
+
+        for time_ in [now + timedelta(days=1), now]:
+            params = {'timestamp': timestamp_of(time_)}
+            await self.send(websocket, method='vulnerability-created', params=params)
+
+        await self.wait_for_output('method: vulnerability-created', count=2)
+        await websocket.close(code=1011)
+        _, positions = await self.accept_subscriptions(2)
+        latest = timestamp_of(datetime.now(timezone.utc) - timedelta(minutes=10))
+        self.assertLessEqual(positions['vulnerability-created'], latest)
+        self.assertGreater(positions['vulnerability-created'], timestamp_of(now - timedelta(minutes=11)))
+
+    async def test_limits_a_stored_position_to_the_present_time_without_a_handled_event(self):
+        ahead = timestamp_of(datetime.now(timezone.utc) + timedelta(hours=1))
+        later = timestamp_of(datetime.now(timezone.utc) + timedelta(hours=1, minutes=10))
+        self.store((ahead, 'vulnerability-created'), (ahead, 'vulnerability-updated'),
+            (later, 'hash', 'vulnerability-created'))
+
+        await self.start_client()
+        _, positions = await self.accept_subscriptions(2)
+        self.assertEqual(positions['vulnerability-created'], ahead)
+        self.assertLessEqual(positions['vulnerability-updated'], timestamp_of(datetime.now(timezone.utc)))
+        await self.stop_client()
+
+        # Nor in a file from an earlier version
+        self.store((ahead,))
+        await self.start_client()
+        _, subscription = await self.accept_subscription()
+        self.assertLessEqual(subscription['params']['from'], timestamp_of(datetime.now(timezone.utc)))
+
+    async def test_replays_an_event_that_the_client_stopped_during(self):
+        # Earlier than the first start, so only a stored position can replay it
+        early = datetime.now(timezone.utc) - timedelta(minutes=30)
+        del self.env['FROM']
+        await self.start_client("print('started'); import time; time.sleep(60)")
+        websocket, _ = await self.accept_subscription()
+        await self.send(websocket, method='vulnerability-created', params={'timestamp': timestamp_of(early)})
+        await self.wait_for_output('started')
+        await self.stop_client()
+
+        await self.start_client()
+        _, positions = await self.accept_subscriptions(2)
+        self.assertEqual(positions['vulnerability-created'], timestamp_of(early - timedelta(minutes=10)))
+
+    async def test_skips_every_handled_event_of_a_replay_longer_than_it_remembers(self):
+        await self.start_client(replace={'REMEMBERED_EVENTS = 1000': 'REMEMBERED_EVENTS = 2'})
+        websocket, _ = await self.accept_subscription()
+        events = [{'timestamp': TIMESTAMP, 'id': 'event-{}'.format(i)} for i in range(5)]
+
+        for params in events:
+            await self.send(websocket, method='vulnerability-created', params=params)
+
+        await self.wait_for_output('"event-4"')
+        await websocket.close(code=1011)
+        websocket, _ = await self.accept_subscriptions(2)
+
+        for params in [*events, {'timestamp': TIMESTAMP, 'id': 'last'}]:
+            await self.send(websocket, method='vulnerability-created', params=params)
+
+        await self.wait_for_output('"last"')
+        self.assertEqual(self.output.count('method:'), 6)
+
+    async def test_subscribes_only_after_the_event_in_progress(self):
+        await self.start_client("import time; print('started'); time.sleep(1.5); print('finished')")
+        websocket, _ = await self.accept_subscription()
+        await self.send(websocket, method='vulnerability-created', params={'timestamp': TIMESTAMP})
+        await self.wait_for_output('started')
+        websocket.transport.abort()
+
+        _, positions = await self.accept_subscriptions(2)
+        self.assertIn('finished', self.output)
+        self.assertEqual(positions['vulnerability-created'], REPLAY_FROM)
+
+    async def test_waits_longer_after_each_failure_of_the_same_event(self):
+        # Fails for the events in the file, so that the test decides when each succeeds
+        await self.start_client(FAILS_WHILE_LISTED, replace=FAST)
+        self.fail_for('a', 'b')
+        a = {'timestamp': TIMESTAMP, 'id': 'a'}
+        b = {'timestamp': TIMESTAMP, 'id': 'b'}
+
+        for params, delay, count in [(a, 0.25, 1), (b, 0.25, 2), (a, 0.5, 1), (b, 0.5, 2)]:
+            websocket, _ = await self.accept_all()
+            method = 'vulnerability-created' if params is a else 'vulnerability-updated'
+            await self.send(websocket, method=method, params=params)
+
+            # The failures of the other event do not count
+            await self.wait_for_output('reconnecting in {} s\n'.format(delay), count=count)
+
+    async def test_handles_no_event_after_one_that_failed(self):
+        await self.start_client(FAILS_WHILE_LISTED, replace=FAST)
+        self.fail_for('a')
+        websocket, requests = await self.receive_subscriptions(1)
+
+        # Together, once the subscription is answered. The last is before the position, so without moving that
+        # the server would not send it again.
+        for id, timestamp in [('a', TIMESTAMP), ('b', TIMESTAMP), ('c', '2025-12-31T00:00:00.000Z')]:
+            await self.send(websocket, method='vulnerability-created', params={'timestamp': timestamp, 'id': id})
+
+        await self.answer(websocket, requests[0])
+        _, positions = await self.accept_all()
+        self.assertNotIn('handled', self.output)
+        self.assertEqual(positions['vulnerability-created'], '2025-12-30T23:59:59.999Z')
+
+    async def test_asks_last_for_a_type_that_keeps_failing(self):
+        self.env['EVENTS'] = 'created, updated, closed'
+        self.store((FROM, 'created'), (FROM, 'updated'), (REPLAY_FROM, 'closed'))
+        await self.start_client(FAILS_WHILE_LISTED, replace=FAST)
+        self.fail_for('update')
+        normal = [['created', 'updated'], ['closed']]
+
+        # One failure does not change the order. After that the others take turns to go first.
+        for expected in [normal, normal, [['created'], ['closed'], ['updated']],
+                [['closed'], ['created'], ['updated']], [['created'], ['closed'], ['updated']]]:
+            websocket, requests = await self.receive_subscriptions(len(expected))
+            self.assertEqual([request['params']['events'] for request in requests], expected)
+
+            for request in requests:
+                await self.answer(websocket, request)
+
+            await self.send(websocket, method='updated', params={'timestamp': TIMESTAMP, 'id': 'update'})
+
+    async def test_restores_the_order_once_the_event_succeeds(self):
+        self.env['EVENTS'] = 'created, updated'
+
+        # Also when it was replayed with other fields
+        for fields in [{}, {'other': 'field'}]:
+            with self.subTest(fields):
+                self.store((REPLAY_FROM, 'created'), (FROM, 'updated'))
+                self.fail_for('update')
+                await self.start_client(FAILS_WHILE_LISTED, replace=FAST)
+                update = {'timestamp': TIMESTAMP, 'id': 'update'}
+
+                # Types with the same position would share a request
+                for _ in range(2):
+                    websocket, _ = await self.accept_all()
+                    await self.send(websocket, method='updated', params=update)
+
+                websocket, requests = await self.receive_subscriptions(2)
+                self.assertEqual([request['params']['events'] for request in requests], [['created'], ['updated']])
+                for request in requests:
+                    await self.answer(websocket, request)
+
+                self.fail_for()
+                await self.send(websocket, method='updated', params={**update, **fields})
+                await self.wait_for_output('handled update')
+                await websocket.close(code=1011)
+
+                # Both have the same position again, so there is one request
+                _, requests = await self.receive_subscriptions(1)
+                self.assertEqual(requests[0]['params'], {'events': ['created', 'updated'], 'from': REPLAY_FROM})
+                await self.stop_client()
+                self.output = ''
+
+    async def test_stores_again_once_a_write_succeeds(self):
+        # A directory in the place of the file cannot be written to
+        os.mkdir(self.path)
+        await self.start_client()
+        websocket, _ = await self.accept_subscription()
+        params = {'timestamp': TIMESTAMP}
+        await self.send(websocket, method='vulnerability-created', params=params)
+        await self.answer_heartbeat(websocket)
+        self.assertIn('Could not store', self.output)
+        os.rmdir(self.path)
+
+        # Also after an event that it skips
+        await self.send(websocket, method='vulnerability-created', params=params)
+        await self.answer_heartbeat(websocket)
+        with open(self.path) as f:
+            self.assertIn('{} vulnerability-created\n'.format(REPLAY_FROM), f.read())
 
     async def test_uses_from_after_a_run_that_was_refused(self):
         del self.env['FROM']
         await self.start_client()
         websocket = await self.wait_for(self.connections.get())
         subscription = await self.receive(websocket)
-        await self.send(websocket, id=subscription['id'], error={'code': -32000, 'message': 'refused'})
-        await asyncio.wait_for(self.client.wait(), TIMEOUT)
+        await self.refuse(websocket, subscription, -32602)
+        await self.wait_for_exit(1)
 
         self.env['FROM'] = FROM
         await self.start_client()
@@ -745,6 +1056,50 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             await self.send(websocket, result=events, id=subscription['id'])
 
         return websocket, positions
+
+    # Waits for the client to connect and send a number of requests, without an answer to them
+    async def receive_subscriptions(self, count):
+        websocket = await self.wait_for(self.connections.get())
+        return websocket, [await self.receive(websocket) for _ in range(count)]
+
+    # The same as accept_subscriptions(), for however many requests it takes to subscribe to every event type
+    async def accept_all(self):
+        websocket = await self.wait_for(self.connections.get())
+        positions = {}
+
+        while len(positions) < len(self.env['EVENTS'].split(',')):
+            subscription = await self.receive(websocket)
+            events = subscription['params']['events']
+            positions.update(dict.fromkeys(events, subscription['params']['from']))
+            await self.answer(websocket, subscription)
+
+        return websocket, positions
+
+    async def answer(self, websocket, subscription):
+        await self.send(websocket, result=subscription['params']['events'], id=subscription['id'])
+
+    async def refuse(self, websocket, subscription, code):
+        await self.send(websocket, id=subscription['id'], error={'code': code, 'message': 'refused'})
+
+    # The client answers once it has handled every message before it
+    async def answer_heartbeat(self, websocket):
+        await self.send(websocket, method='heartbeat', id='heartbeat-1')
+        self.assertEqual((await self.receive(websocket))['id'], 'heartbeat-1')
+
+    # Not wait_for(), which fails when the client exits
+    async def wait_for_exit(self, code):
+        await asyncio.wait_for(self.client.wait(), TIMEOUT)
+        await self.reader
+        self.assertEqual(self.client.returncode, code, self.output)
+
+    # Each line of the stored file, as its fields
+    def store(self, *lines):
+        with open(self.path, 'w') as f:
+            f.write('\n'.join(' '.join(line) for line in lines))
+
+    def fail_for(self, *ids):
+        with open(os.path.join(self.directory, 'failing'), 'w') as f:
+            f.write(' '.join(ids))
 
     async def receive(self, websocket):
         return json.loads(await self.wait_for(websocket.recv()))

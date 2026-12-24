@@ -21,11 +21,12 @@ with `wss://`, so the tests create a throwaway certificate with `openssl`, which
 and point `SSL_CERT_FILE` at it.
 
 Most tests send made-up events to the real `notification()`, so in a copy with integration code they
-run that code too. Those of failing integration code replace `notification()` in a temporary copy. The client gets the environment variables the tests set, not those of the shell,
-except the two that Python itself can need: `SYSTEMROOT` and `LD_LIBRARY_PATH`. The event test relies
-on `notification()` printing the event.
+run that code too. Those that need other integration code or shorter waits run a temporary copy of
+`main.py` with that text replaced, so they fail when a constant they replace is renamed. The client gets
+the environment variables the tests set, not those of the shell, except the two that Python itself can
+need: `SYSTEMROOT` and `LD_LIBRARY_PATH`. The event test relies on `notification()` printing the event.
 
-The 31 second heartbeat timeout is not tested.
+The mock server does not replay events itself. Behaviour of the real server needs a tenant to check.
 
 ## Configuration
 
@@ -45,52 +46,66 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
 2.0 over a WebSocket to `/api/ss/events`:
 
 - **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from` for each
-  different replay position, with the event types that have it. If the server refuses a request, the
-  client closes the connection and exits, with code 0. If there is no response within 5 seconds of
-  the request or of the last message handled since, it closes the connection and reconnects. While
-  connected, it subscribes again every hour, because the server stops sending an event type when access to
-  it is lost, and does not start again by itself. A refusal then is only printed.
-- **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`.
+  different replay position, with the event types that have it. It handles no event before every request
+  is answered. A request refused with `-32603`, `-32000` or `-32001` counts as answered, and is sent again
+  on the same connection, after 1 second and then twice as long after each further refusal, up to 1
+  minute. Any other error means that the request itself is wrong, so the client exits with code 1.
+  Without an answer in 30 seconds, not counting the time `notification()` takes, it drops the connection.
+- **Order:** the server sends the replay of the first request by itself, then those of the others merged in
+  the order of their timestamps. So events keep their order within a type, but not always between types
+  with different positions. The type of an event that failed twice gets a request of its own at the end
+  until the event succeeds, because it can depend on one of another type. After each further failure,
+  another of the other requests goes first. One failure can be temporary, and does not change the order.
+- **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`,
+  one at a time and in the order they arrive.
+- **Failed events:** when `notification()` raises an exception, the client drops the connection, handles none
+  of the events after it, and reconnects to replay it. The wait doubles with each further failure of the
+  same event, from 1 second up to 1 minute.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
-  seconds without one, the client closes the connection. The library's own pings are turned off.
-- **Reconnect:** `connect()` loops, and prints to stderr why a connection ended or could not be made. The
-  wait before the next one starts at 1 second and doubles each time, up to 1 minute, until a connection
-  lasts long enough to get a heartbeat. So it also grows while the handler keeps failing on an event.
-  After a 401 the wait is 5 minutes, as the server also sends that when it could not read the API key.
-- **Exit:** a setting that is not valid, a 403 and a close with code 1008 end the client with code 1, as
-  trying again cannot help. A refused subscription, `SIGINT` and `SIGTERM` end it with code 0. Each is
-  through `sys.exit()`, so do not catch `SystemExit` or use a bare `except:`.
+  seconds without one, the client drops the connection. The library's own pings are turned off.
+- **Reconnect:** `connect()` loops, and prints to stderr why a connection ended or could not be made. Connecting
+  can take 30 seconds. The wait before the next connection is 1 second, and doubles, up to 1 minute, with
+  each connection in a row that fails or ends before every subscribe request is answered. After a `401`
+  it is 5 minutes, as the server also sends that when it could not read the API key. The client also
+  reconnects every hour, because the server stops sending an event type when access to it is lost, and
+  does not start again by itself. Subscribing again on the open connection would not end a replay under
+  way, whose events would then arrive twice.
+- **Exit:** a setting that is not valid, a subscribe request that is wrong, a `403` and a close with code
+  `1008` end the client with code 1, as trying again cannot help. After a `1008` it first handles the
+  events it has received. `SIGINT` and `SIGTERM` end it with code 0. Each is through `sys.exit()`, so do
+  not catch `SystemExit` or use a bare `except:`.
 - **Replay:** each event type has a replay position of its own. With one for all, the other types would
   move it on while the server is not sending a type, and what was missed of that type would be lost. The
   position is sent as `from` on the next subscribe, and the server sends only what is later. It can
-  publish an event after another with a later timestamp, so the position is ten minutes before the
-  latest `params.timestamp` handled. It moves on after `notification()` returns, so an event whose
-  handler fails, or is interrupted, is replayed. An event that is not later than the position moves
-  it to 1 ms before that event until it is handled, for the same reason. If the handler fails on it, the
-  replay includes events that the client no longer remembers, which are handled again.
+  publish an event after another with a later timestamp, so once `notification()` returns, the position
+  becomes ten minutes before the event's `params.timestamp`, or before the present time if that is
+  earlier, unless that would move it back. An event that is not later than the position moves it to 1 ms
+  before that event until it is handled. When it is the first of its type, the position moves to ten
+  minutes before it and stays there, but not to before `FROM` unless the event itself is earlier.
 - **Repeats:** a replay includes events already handled. The client skips those it remembers, which are the
-  last 1000 it handled of the type and any later than the position. It remembers more than the next replay
-  includes, because an event can move the position on while a replay from the earlier position is on its
-  way. It recognises them by a hash of the method and the whole of `params`. A replayed event holds the fields the user has access to at that time, so after a
-  change of access it does not match and is handled again. That is deliberate: matching on the timestamp
-  and record ID instead could drop one of two changes to a record in the same millisecond.
+  last 1000 it handled of the type and any later than the position. It recognises them by a hash of the
+  method and the whole of `params`. A replayed event holds the fields the user has access to at that time,
+  so after a change of access it does not match and is handled again. That is deliberate: matching on the
+  timestamp and record ID instead could drop one of two changes to a record in the same millisecond.
 - **Stored positions:** `.replay_timestamp` in the working directory has a line with the position and name
   of each event type, then one with the timestamp, hash and event type of each handled event that a
   replay would include. A file with only a timestamp, as earlier versions wrote, applies to every type. It
-  is read only as the client starts, so a file that cannot be written matters only once the client is
-  restarted. It is overwritten without being emptied first, so a failed write keeps what it holds. An
-  event type with no stored position starts from `FROM`, or else from ten minutes before the current
-  time, as the server's clock can be behind. That is stored once the subscription succeeds.
+  is read only as the client starts. A position later than the present time is then limited to it, unless
+  the file has a handled event of the type: the clock of the client is then behind. The file is
+  overwritten without being emptied first, so a failed write keeps what it holds. An event type with no
+  stored position starts from `FROM`, or else from ten minutes before the current time, as the server's
+  clock can be behind. That is stored before the first event is handled and, without `FROM`, once a
+  subscription succeeds.
 
 ## Conventions
 
 - Keep the `ENTER YOUR INTEGRATION CODE HERE` comments in `notification()`. The README tells
   customers to look for them.
 - `notification()` is a plain function called on the event loop. Slow work in it blocks heartbeat
-  replies. An exception it raises drops the connection and reconnects, which replays the same event:
-  one that always fails is retried until the handler catches the exception.
-- `connect()` prints only the exception behind a reconnect. Print the traceback there when debugging
-  one.
+  replies. An event that always fails is retried until the handler catches the exception.
+- State of one connection belongs in `Connection`, so that nothing of it is left for the next one.
+- `connect()` prints only the exception behind a reconnect, and a traceback only when `notification()`
+  fails. Print the traceback there when debugging a reconnect.
 - Avoid adding dependencies. `websockets` is pinned in `requirements.txt`, and its API changes between
   major versions (`additional_headers` was once `extra_headers`), so check `main.py` when bumping it.
 - `.replay_timestamp` is runtime state. Do not commit it. Deleting it changes where replay starts.
