@@ -416,12 +416,16 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             await self.stop_server()
 
     async def test_waits_longer_after_each_connection_until_a_heartbeat(self):
-        await self.start_client(replace={'\nRECONNECT_DELAY = 1\n': '\nRECONNECT_DELAY = 0.25\n'})
+        await self.start_client(replace={
+            '\nRECONNECT_DELAY = 1\n': '\nRECONNECT_DELAY = 0.25\n',
+            'MAX_RECONNECT_DELAY = 60': 'MAX_RECONNECT_DELAY = 0.5'
+        })
 
-        for delay in [0.25, 0.5, 1.0]:
+        # The last is the longest wait
+        for delay, count in [(0.25, 1), (0.5, 1), (0.5, 2)]:
             websocket, _ = await self.accept_subscription()
             await websocket.close(code=1011)
-            await self.wait_for_output('reconnecting in {} s\n'.format(delay))
+            await self.wait_for_output('reconnecting in {} s\n'.format(delay), count=count)
 
         websocket, _ = await self.accept_subscription()
         await self.send(websocket, method='heartbeat', id='heartbeat-1')
