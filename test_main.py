@@ -234,6 +234,24 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.reader
         self.assertEqual(self.client.returncode, 0, self.output)
 
+    async def test_exits_when_the_integration_code_calls_exit(self):
+        await self.start_client('sys.exit(3)')
+        websocket, _ = await self.accept_subscription()
+
+        await self.send(websocket, method='vulnerability-created', params={})
+        await asyncio.wait_for(self.client.wait(), TIMEOUT)
+        self.assertEqual(self.client.returncode, 3)
+
+    async def test_stays_connected_after_an_event_without_params(self):
+        await self.start_client('print(method, params)')
+        websocket, _ = await self.accept_subscription()
+
+        await self.send(websocket, method='vulnerability-created')
+        await self.wait_for_output('vulnerability-created None')
+
+        await self.send(websocket, method='heartbeat', id='heartbeat-1')
+        self.assertEqual((await self.receive(websocket))['id'], 'heartbeat-1')
+
     async def test_replays_an_event_that_the_integration_code_failed_on(self):
         # The second is also what the client itself handles for a message that is not JSON
         for code in ["raise Exception('failed')", "json.loads('not json')"]:
