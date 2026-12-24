@@ -226,13 +226,17 @@ def handle_event(method, params):
     if timestamp is not None:
         # Never before where it was, because the events before that can be forgotten
         start = timestamp - REPLAY_OVERLAP
-        position = start if position is None else max(start, position)
+        start = start if position is None else max(start, position)
+
+        # Nothing to store, which is so for most events of a replay
+        if event_hash in handled and start == position:
+            return
 
         handled[event_hash] = timestamp
-        replay_positions[method] = position
+        replay_positions[method] = start
 
         for key in list(handled)[:-REMEMBERED_EVENTS]:
-            if handled[key] <= position:
+            if handled[key] <= start:
                 del handled[key]
 
         store_replay()

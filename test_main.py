@@ -326,6 +326,22 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([line[0] for line in lines if len(line) == 2], [TIMESTAMP, FROM])
         self.assertEqual([line[0] for line in lines if len(line) == 3], ['2026-01-02T03:14:05.678Z'])
 
+    async def test_does_not_store_again_after_an_event_that_it_skips(self):
+        await self.start_client()
+        websocket, _ = await self.accept_subscription()
+        path = os.path.join(self.directory, '.replay_timestamp')
+
+        for stored in [True, False]:
+            await self.send(websocket, method='vulnerability-created', params={'timestamp': TIMESTAMP})
+
+            # The answer follows the handling of the event
+            await self.send(websocket, method='heartbeat', id='heartbeat-1')
+            await self.receive(websocket)
+            self.assertEqual(os.path.exists(path), stored)
+
+            if stored:
+                os.remove(path)
+
     async def test_handles_equal_events_without_a_timestamp(self):
         await self.start_client()
         websocket, _ = await self.accept_subscription()
