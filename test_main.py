@@ -68,10 +68,12 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             'PYTHONPATH': os.pathsep.join(os.path.abspath(path) for path in sys.path)
         }
 
-        # Python itself can need these to start or to use sockets
+        # Python itself can need these to start or to use sockets.
+        # Absolute, as the client runs in another directory.
         for name in ['SYSTEMROOT', 'LD_LIBRARY_PATH']:
             if name in os.environ:
-                self.env[name] = os.environ[name]
+                paths = os.environ[name].split(os.pathsep)
+                self.env[name] = os.pathsep.join(os.path.abspath(path) for path in paths)
 
     # The client goes first: it writes to the directory and reconnects while it runs
     async def asyncTearDown(self):
