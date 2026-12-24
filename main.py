@@ -454,8 +454,11 @@ def load_replay():
 
     lines = stored.splitlines()
 
-    # A failed write cut the last line short. Earlier versions stored a single line without an end.
-    if len(lines) > 1 and not stored.endswith('\n'):
+    # After an empty line is what an interrupted write left of the older file. Without one, a last line that has no
+    # end was cut short, except the only line of a file from an earlier version.
+    if '' in lines:
+        lines = lines[:lines.index('')]
+    elif len(lines) > 1 and not stored.endswith('\n'):
         lines.pop()
 
     for line in lines:
@@ -547,10 +550,13 @@ def store_replay():
 
     # Not raised, as that would reconnect and replay an event that has been handled
     try:
-        # Not emptied first, so that a write that fails leaves the stored positions as they were
-        with open('.replay_timestamp', 'w', encoding='utf-8', opener=open_without_emptying) as f:
-            f.write(''.join(lines))
-            f.truncate()
+        # Not emptied first, so that a write that fails leaves the stored positions as they were. Then the empty line
+        # and the rest of the older file are removed. A client that stops before that ignores them when it starts.
+        content = ''.join(lines)
+
+        with open('.replay_timestamp', 'w', encoding='utf-8', newline='\n', opener=open_without_emptying) as f:
+            f.write(content + '\n')
+            f.truncate(len(content.encode()))
 
         replay_stored = True
         lines_to_add = max(MIN_ADDED_LINES, len(lines))

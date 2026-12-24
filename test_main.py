@@ -503,6 +503,22 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             'vulnerability-created': '2026-01-02T19:30:00.000Z', 'vulnerability-updated': FROM
         })
 
+    async def test_ignores_what_an_interrupted_write_left_of_the_older_file(self):
+        # Longer than what replaces it, with a position at the end
+        old = [(TIMESTAMP, 'hash-{}'.format(i), 'vulnerability-created') for i in range(20)]
+        self.store((FROM, 'vulnerability-created'), (FROM, 'vulnerability-updated'), *old,
+            (TIMESTAMP, 'vulnerability-created'))
+
+        # Stops before it removes the rest of the older file
+        await self.start_client(replace={'            f.truncate(': '            sys.exit()\n            f.truncate('})
+        websocket, _ = await self.accept_subscriptions(2)
+        await self.send(websocket, method='vulnerability-created', params={'timestamp': '2026-01-02T03:00:00.000Z'})
+        await self.wait_for_exit(0)
+
+        await self.start_client()
+        _, positions = await self.accept_subscriptions(2)
+        self.assertEqual(positions['vulnerability-created'], '2026-01-02T02:59:59.999Z')
+
     async def test_writes_the_whole_file_when_it_was_removed(self):
         await self.start_client()
         websocket, _ = await self.accept_subscription()
