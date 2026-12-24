@@ -8,6 +8,7 @@ import ssl
 import sys
 import uuid
 import websockets
+import websockets.uri
 
 from datetime import datetime, timedelta, timezone
 from json.decoder import JSONDecodeError
@@ -38,6 +39,16 @@ handled_events = {}
 # had no access to them
 RESUBSCRIBE_INTERVAL = 60 * 60
 
+# The wait before the next connection, in seconds. It doubles each time, up to the maximum, until a
+# connection lasts long enough to get a heartbeat.
+RECONNECT_DELAY = 1
+MAX_RECONNECT_DELAY = 60
+reconnect_delay = RECONNECT_DELAY
+
+# The wait after a 401. The API key is probably not valid, but the server also sends this when it could not
+# read the key.
+UNAUTHORIZED_DELAY = 5 * 60
+
 def signal_handler(signum, frame):
     sys.exit()
 
@@ -48,6 +59,8 @@ async def main():
     await connect()
 
 async def connect():
+    global reconnect_delay
+
     if 'HOSTNAME' not in os.environ:
         print('Environment variable HOSTNAME is undefined', file=sys.stderr)
         sys.exit(1)
@@ -64,14 +77,23 @@ async def connect():
         print('Environment variable EVENTS has no event types', file=sys.stderr)
         sys.exit(1)
 
-    load_replay()
-
     port = 443
 
     if 'PORT' in os.environ:
         port = os.environ['PORT']
 
     uri = 'wss://{}:{}/api/ss/events'.format(os.environ['HOSTNAME'], port)
+
+    try:
+        if '/' in os.environ['HOSTNAME']:
+            raise ValueError('HOSTNAME has to be without a scheme or path')
+
+        websockets.uri.parse_uri(uri)
+    except (ValueError, websockets.InvalidURI) as err:
+        print('Environment variable HOSTNAME or PORT is not valid: {}'.format(err), file=sys.stderr)
+        sys.exit(1)
+
+    load_replay()
 
     headers = { 'X-SSAPI-KEY': os.environ['X_SSAPI_KEY'] }
 
@@ -81,19 +103,39 @@ async def connect():
     # Uncomment the following if using self-signed certificates, with the path to your certificate
     #ssl_context = ssl.create_default_context(cafile='/path/to/certificate.pem')
 
-    # Ends only when the subscription is refused or the client is told to stop, both with sys.exit()
+    # Ends only with sys.exit(): when the server refuses the client for good, or the client is told to stop
     while True:
+        reason = 'Connection closed'
+        status = None
+        close_code = None
+
         try:
             async with websockets.connect(
                 uri, ping_interval=None, ping_timeout=None, ssl=ssl_context, additional_headers=headers
             ) as websocket:
                 await receive(websocket)
-
-            print('Connection closed - reconnecting', file=sys.stderr)
         except Exception as err:
-            print('Connection failed - reconnecting: {!r}'.format(err), file=sys.stderr)
+            reason = 'Connection failed: {!r}'.format(err)
 
-        await asyncio.sleep(1)
+            if isinstance(err, websockets.InvalidStatus):
+                status = err.response.status_code
+            elif isinstance(err, websockets.ConnectionClosed) and err.rcvd is not None:
+                close_code = err.rcvd.code
+
+        # The licence does not include the API, or, for 1008, the API key can also have stopped being valid
+        if status == 403 or close_code == 1008:
+            print('{} - exiting, as this has to be fixed first'.format(reason), file=sys.stderr)
+            sys.exit(1)
+
+        if status == 401:
+            delay = UNAUTHORIZED_DELAY
+            reason += ' - check the API key'
+        else:
+            delay = reconnect_delay
+            reconnect_delay = min(reconnect_delay * 2, MAX_RECONNECT_DELAY)
+
+        print('{} - reconnecting in {} s'.format(reason, delay), file=sys.stderr)
+        await asyncio.sleep(delay)
 
 async def receive(websocket):
     global heartbeat_task
@@ -134,7 +176,8 @@ async def process(websocket, message):
                         'id': payload['id']
                     }))
 
-                    global heartbeat_task
+                    global heartbeat_task, reconnect_delay
+                    reconnect_delay = RECONNECT_DELAY
                     heartbeat_task.cancel()
                     heartbeat_task = asyncio.create_task(heartbeat(websocket))
             else:

@@ -111,9 +111,12 @@ After a restart there can be several of these lines, because event types with di
 are subscribed to separately. The client also subscribes again every hour, so that events resume after your
 access to them was removed and then restored.
 
-If the connection is lost or cannot be made, the client prints the reason and tries again every second
-until you stop it. It exits by itself only if a setting is not valid, or if your subscription is refused
-after it connects.
+If the connection is lost or cannot be made, the client prints the reason and tries again. It waits 1 second
+at first, and longer each time, up to 1 minute. If your API key is rejected, it waits 5 minutes.
+
+The client exits by itself only when trying again cannot help: a setting is not valid, your subscription is
+refused, your AttackForge licence does not include the Self-Service API, or your API key stops being valid
+while the client is connected. It does not restart itself, so use a process manager for long-running use.
 
 Your client is now working and you will see new events output to the terminal as they are
 pushed from AttackForge.
@@ -133,7 +136,7 @@ those that your code has handled.
 
 If your code raises an exception, or the client stops while your code is running, the event is sent
 again on the next connection. Catch the exceptions for events that you want to skip, otherwise the client
-will keep retrying them.
+will keep retrying them, waiting longer each time, up to 1 minute.
 
 Make sure that your code can handle an event twice. That happens when the client stops while your code is
 running, when your access to some of the fields of an event changes before it is sent again, or when your

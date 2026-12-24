@@ -49,6 +49,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(shutil.rmtree, self.directory)
 
         self.connections = asyncio.Queue()
+        self.reject_with = None
         self.client = None
         self.output = ''
 
@@ -95,7 +96,10 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('Environment variable {} is undefined'.format(name), result.stderr)
 
     async def test_exits_when_a_variable_is_not_valid(self):
-        for name, value in [('EVENTS', ' , '), ('FROM', 'yesterday'), ('FROM', '2026-01-01T00:00:00')]:
+        for name, value in [
+            ('EVENTS', ' , '), ('FROM', 'yesterday'), ('FROM', '2026-01-01T00:00:00'),
+            ('PORT', 'https'), ('PORT', '65536'), ('HOSTNAME', ''), ('HOSTNAME', 'https://localhost')
+        ]:
             with self.subTest(name, value=value):
                 result = await asyncio.to_thread(
                     subprocess.run, [sys.executable, MAIN], cwd=self.directory, env={**self.env, name: value},
@@ -103,7 +107,8 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
                 )
 
                 self.assertEqual(result.returncode, 1)
-                self.assertIn('Environment variable {} '.format(name), result.stderr)
+                self.assertIn('Environment variable ', result.stderr)
+                self.assertIn(name, result.stderr)
 
     async def test_sends_the_api_key_and_subscribes_to_the_events(self):
         await self.start_client()
@@ -333,8 +338,48 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             await self.wait_for_output('Connection failed', count=2)
 
             await self.start_server(port)
-            await self.accept_subscription()
+            websocket, _ = await self.accept_subscription()
+
+            # So that the wait before the next connection is short again
+            await self.send(websocket, method='heartbeat', id='heartbeat-1')
+            await self.receive(websocket)
             await self.stop_server()
+
+    async def test_waits_longer_after_each_connection_until_a_heartbeat(self):
+        await self.start_client(replace={'\nRECONNECT_DELAY = 1\n': '\nRECONNECT_DELAY = 0.25\n'})
+
+        for delay in [0.25, 0.5, 1.0]:
+            websocket, _ = await self.accept_subscription()
+            await websocket.close(code=1011)
+            await self.wait_for_output('reconnecting in {} s\n'.format(delay))
+
+        websocket, _ = await self.accept_subscription()
+        await self.send(websocket, method='heartbeat', id='heartbeat-1')
+        await self.receive(websocket)
+        await websocket.close(code=1011)
+        await self.wait_for_output('reconnecting in 0.25 s\n', count=2)
+
+    async def test_waits_long_after_the_api_key_is_rejected(self):
+        self.reject_with = 401
+        await self.start_client()
+
+        await self.wait_for_output('check the API key - reconnecting in 300 s')
+        self.assertIsNone(self.client.returncode)
+
+    async def test_exits_when_the_server_refuses_the_client_for_good(self):
+        with self.subTest('403'):
+            self.reject_with = 403
+            await self.start_client()
+            await asyncio.wait_for(self.client.wait(), TIMEOUT)
+            self.assertEqual(self.client.returncode, 1)
+
+        with self.subTest('1008'):
+            self.reject_with = None
+            await self.start_client()
+            websocket, _ = await self.accept_subscription()
+            await websocket.close(code=1008)
+            await asyncio.wait_for(self.client.wait(), TIMEOUT)
+            self.assertEqual(self.client.returncode, 1)
 
     @unittest.skipIf(sys.platform == 'win32', 'Windows ends the process without a signal')
     async def test_exits_on_a_signal(self):
@@ -490,7 +535,12 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             self.connections.put_nowait(websocket)
             await websocket.wait_closed()
 
-        self.server = await serve(accept, '127.0.0.1', port, ssl=self.ssl_context)
+        # With an HTTP status, before the connection is made
+        def reject(connection, request):
+            if self.reject_with is not None:
+                return connection.respond(self.reject_with, 'rejected')
+
+        self.server = await serve(accept, '127.0.0.1', port, ssl=self.ssl_context, process_request=reject)
 
     async def stop_server(self):
         self.server.close()

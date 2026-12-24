@@ -53,10 +53,13 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
 - **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
   seconds without one, the client closes the connection. The library's own pings are turned off.
-- **Reconnect:** `connect()` loops, waiting 1 second after any connection that ends or cannot be made,
-  and prints the reason to stderr. That includes a rejected API key and a setting that is not valid,
-  such as `PORT`. Only a refused subscription, `SIGINT` or `SIGTERM` ends the client, each through
-  `sys.exit()`, so do not catch `SystemExit` or use a bare `except:`.
+- **Reconnect:** `connect()` loops, and prints to stderr why a connection ended or could not be made. The
+  wait before the next one starts at 1 second and doubles each time, up to 1 minute, until a connection
+  lasts long enough to get a heartbeat. So it also grows while the handler keeps failing on an event.
+  After a 401 the wait is 5 minutes, as the server also sends that when it could not read the API key.
+- **Exit:** a setting that is not valid, a 403 and a close with code 1008 end the client with code 1, as
+  trying again cannot help. A refused subscription, `SIGINT` and `SIGTERM` end it with code 0. Each is
+  through `sys.exit()`, so do not catch `SystemExit` or use a bare `except:`.
 - **Replay:** each event type has a replay position of its own. With one for all, the other types would
   move it on while the server is not sending a type, and what was missed of that type would be lost. The
   position is sent as `from` on the next subscribe, and the server sends only what is later. It can
