@@ -159,9 +159,12 @@ def load_replay_timestamp():
             else:
                 print('Invalid timestamp stored in ".replay_timestamp"')
     except Exception:
-        if 'FROM' in os.environ:
-            print('Loaded replay timestamp from environment: {}'.format(os.environ['FROM']))
-            timestamp = os.environ['FROM']
+        # Nothing is stored before the first subscription
+        pass
+
+    if timestamp is None and 'FROM' in os.environ:
+        print('Loaded replay timestamp from environment: {}'.format(os.environ['FROM']))
+        timestamp = os.environ['FROM']
 
     if timestamp is None:
         now = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
