@@ -56,7 +56,9 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
   `sys.exit()`, so do not catch `SystemExit` or use a bare `except:`.
 - **Replay:** each event's `params.timestamp` is written to `.replay_timestamp` in the working
   directory, and is sent as `from` on the next subscribe. It is stored after `notification()` returns,
-  so an event whose handler fails, or is interrupted, is replayed. It is also kept in memory, which
+  so an event whose handler fails, or is interrupted, is replayed. The exception is one that shares its
+  timestamp with an event already handled, or has an earlier one: the server sends only what is later
+  than `from`. The timestamp is also kept in memory, which
   reconnects use, so a file that cannot be written matters only once the client is restarted. With
   neither a stored timestamp nor `FROM`, the client starts from the current time, and stores
   that once the subscription succeeds.
