@@ -248,6 +248,21 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(subscription['params']['from'], FROM)
                 await self.stop_client()
 
+    async def test_does_not_replay_a_handled_event_when_the_timestamp_cannot_be_stored(self):
+        # A directory in the place of the file cannot be written to
+        os.mkdir(os.path.join(self.directory, '.replay_timestamp'))
+        await self.start_client()
+        websocket, _ = await self.accept_subscription()
+
+        timestamp = '2026-01-02T03:04:05.678Z'
+        await self.send(websocket, method='vulnerability-created', params={'timestamp': timestamp})
+        await self.wait_for_output('Could not store the replay timestamp')
+
+        await websocket.close(code=1011)
+        _, subscription = await self.accept_subscription()
+
+        self.assertEqual(subscription['params']['from'], timestamp)
+
     async def test_replays_a_first_event_that_failed_when_there_is_no_from(self):
         del self.env['FROM']
         await self.start_client("raise Exception('failed')")
