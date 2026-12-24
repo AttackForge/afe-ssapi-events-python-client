@@ -63,11 +63,13 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             'PORT': str(port),
             'EVENTS': 'vulnerability-created, vulnerability-updated',
             'X_SSAPI_KEY': API_KEY,
-            'FROM': FROM
+            'FROM': FROM,
+            # Lets the client find websockets wherever the tests found it
+            'PYTHONPATH': os.pathsep.join(os.path.abspath(path) for path in sys.path)
         }
 
-        # Python itself can need these to start, use sockets or find websockets
-        for name in ['SYSTEMROOT', 'LD_LIBRARY_PATH', 'PYTHONPATH']:
+        # Python itself can need these to start or to use sockets
+        for name in ['SYSTEMROOT', 'LD_LIBRARY_PATH']:
             if name in os.environ:
                 self.env[name] = os.environ[name]
 
