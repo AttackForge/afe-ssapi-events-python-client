@@ -339,7 +339,8 @@ def store_replay():
         print('Could not store the replay timestamps: {}'.format(err), file=sys.stderr)
 
 async def subscribe(websocket, exit_on_failure=True):
-    # One request for each replay position, with every event type that has it
+    # One request for each replay position, with every event type that has it. The server leaves an event type
+    # without access out of its answer. It refuses a request for that only when the user has access to none.
     events_by_position = {}
 
     for event in event_types():
