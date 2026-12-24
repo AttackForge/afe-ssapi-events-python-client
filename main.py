@@ -55,6 +55,10 @@ SUBSCRIBE_TIMEOUT = 30
 # The server sends a heartbeat every 30 seconds
 HEARTBEAT_TIMEOUT = 30 + 1
 
+# How often to send the server a heartbeat reply while data keeps arriving. Its heartbeats wait behind that data, and
+# it closes a connection that has not replied by the time the next one is due.
+EARLY_REPLY_INTERVAL = 10
+
 # Errors that can pass: an internal error, a server error, and no access to any event. Others mean that the
 # request itself is wrong.
 TEMPORARY_ERRORS = [-32603, -32000, -32001]
@@ -82,6 +86,16 @@ failed_connections = 0
 # each, because events of two types that both fail take turns.
 failures = {}
 
+class WebSocket(websockets.ClientConnection):
+    # Called each time data arrives, also when that is only a part of a message
+    on_data = None
+
+    def data_received(self, data):
+        super().data_received(data)
+
+        if self.on_data is not None:
+            self.on_data()
+
 class Connection:
     def __init__(self, websocket):
         self.websocket = websocket
@@ -99,6 +113,10 @@ class Connection:
         self.retry_delay = 0
 
         self.heartbeat_timeout = None
+
+        # When data first arrived after the last heartbeat reply
+        self.data_since = None
+        self.early_reply = None
         self.retries = []
 
     # Ends the connection without waiting for the server, which can be gone. Messages that have already
@@ -106,6 +124,15 @@ class Connection:
     def drop(self, reason):
         print(reason, file=sys.stderr)
         self.websocket.transport.abort()
+
+    async def reply_to_heartbeat(self, id):
+        self.data_since = None
+
+        await self.send({
+            'jsonrpc': '2.0',
+            'result': datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
+            'id': id
+        })
 
     async def send(self, message):
         try:
@@ -180,7 +207,7 @@ async def connect():
         try:
             async with websockets.connect(
                 uri, open_timeout=CONNECT_TIMEOUT, ping_interval=None, ping_timeout=None, ssl=ssl_context,
-                additional_headers=headers, max_size=MAX_MESSAGE_SIZE
+                additional_headers=headers, max_size=MAX_MESSAGE_SIZE, create_connection=WebSocket
             ) as websocket:
                 connection = Connection(websocket)
                 await receive(connection)
@@ -223,6 +250,7 @@ async def receive(connection):
 
     try:
         restart_heartbeat_timeout(connection)
+        connection.websocket.on_data = lambda: data_arrived(connection)
         await subscribe(connection)
 
         while True:
@@ -233,6 +261,7 @@ async def receive(connection):
         raise
     finally:
         # These belong to this connection, not to the next one
+        connection.websocket.on_data = None
         reconnect_timer.cancel()
         connection.heartbeat_timeout.cancel()
 
@@ -255,13 +284,7 @@ async def process(connection, message):
         if 'method' in payload:
             if 'id' in payload:
                 if payload['method'] == 'heartbeat':
-                    await connection.send({
-                        'jsonrpc': '2.0',
-                        'result': datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
-                        'id': payload['id']
-                    })
-
-                    restart_heartbeat_timeout(connection)
+                    await connection.reply_to_heartbeat(payload['id'])
             else:
                 params = None
 
@@ -393,6 +416,19 @@ def notify(connection, method, params, event_hash, timestamp):
         restart_heartbeat_timeout(connection, connection.heartbeat_timeout.when() + blocked)
 
     return True
+
+# Any data shows that the server is there. A heartbeat cannot arrive during a large event, or before the events that
+# the server sent ahead of it, which can take longer than the timeout on a slow link.
+def data_arrived(connection):
+    now = asyncio.get_running_loop().time()
+    restart_heartbeat_timeout(connection)
+
+    if connection.data_since is None:
+        connection.data_since = now
+    elif now - connection.data_since >= EARLY_REPLY_INTERVAL:
+        # The server takes a reply with any id. This one answers no heartbeat in particular.
+        connection.data_since = None
+        connection.early_reply = asyncio.create_task(connection.reply_to_heartbeat(None))
 
 def restart_heartbeat_timeout(connection, when=None):
     loop = asyncio.get_running_loop()
