@@ -125,7 +125,7 @@ async def process(websocket, message):
                 # Only once the event is handled, so that one that fails is replayed
                 timestamp = params.get('timestamp') if isinstance(params, dict) else None
 
-                # The length that load_replay_timestamp() expects
+                # The server always sends this format: 2026-01-01T00:00:00.000Z
                 if isinstance(timestamp, str) and len(timestamp) == 24:
                     store_replay_timestamp(timestamp)
 
