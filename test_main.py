@@ -374,6 +374,23 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.output.count('handled first'), 1)
 
+    async def test_handles_a_replayed_event_again_when_its_fields_changed(self):
+        await self.start_client()
+        websocket, _ = await self.accept_subscription()
+        event = {'timestamp': TIMESTAMP, 'id': 'example'}
+        await self.send(websocket, method='vulnerability-created', params=event)
+        await self.wait_for_output('method: vulnerability-created')
+        await websocket.close(code=1011)
+
+        # As after a change of access. The one without a change is skipped.
+        websocket, _ = await self.accept_subscriptions(2)
+        for params in [event, {**event, 'other': 'field'}]:
+            await self.send(websocket, method='vulnerability-created', params=params)
+
+        await self.answer_heartbeat(websocket)
+        self.assertEqual(self.output.count('method: vulnerability-created'), 2)
+        self.assertIn('"other": "field"', self.output)
+
     async def test_keeps_the_position_after_an_event_that_is_earlier_than_it(self):
         await self.start_client()
         websocket, _ = await self.accept_subscription()
