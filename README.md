@@ -107,6 +107,9 @@ If your client is successfully subscribed to the events, you should see similar 
 
 	Subscribed to the following events: [ 'vulnerability-created', 'vulnerability-updated' ]
 
+If the connection is lost or cannot be made, the client prints the reason and tries again every second
+until you stop it. It exits by itself only if your subscription is refused.
+
 Your client is now working and you will see new events output to the terminal as they are
 pushed from AttackForge.
 

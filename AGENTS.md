@@ -25,8 +25,7 @@ run that code too. Those of failing integration code replace `notification()` in
 except the two that Python itself can need: `SYSTEMROOT` and `LD_LIBRARY_PATH`. The event test relies
 on `notification()` printing the event.
 
-The 5 second subscription timeout and the 31 second heartbeat timeout are not tested. Nor are the
-cases in which the client exits instead of reconnecting.
+The 31 second heartbeat timeout is not tested.
 
 ## Configuration
 
@@ -46,14 +45,15 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
 2.0 over a WebSocket to `/api/ss/events`:
 
 - **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from`. If
-  the request fails or gets no response within 5 seconds, it closes the connection and exits, with
-  code 0.
+  the server refuses the request, the client closes the connection and exits, with code 0. If there is
+  no response within 5 seconds, it closes the connection and reconnects.
 - **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
   seconds without one, the client closes the connection. The library's own pings are turned off.
-- **Reconnect:** `connect()` calls itself again after 1 second, but only when the message loop raises,
-  as it does when the connection drops. A clean close, from either side, ends the loop without an
-  exception and the process exits. A reconnect attempt that fails also ends the process.
+- **Reconnect:** `connect()` loops, waiting 1 second after any connection that ends or cannot be made,
+  and prints the reason to stderr. That includes a rejected API key and a setting that is not valid,
+  such as `PORT`. Only a refused subscription, `SIGINT` or `SIGTERM` ends the client, each through
+  `sys.exit()`, so do not catch `SystemExit` or use a bare `except:`.
 - **Replay:** each event's `params.timestamp` is written to `.replay_timestamp` in the working
   directory, and is sent as `from` on the next subscribe. It is stored after `notification()` returns,
   so an event whose handler fails, or is interrupted, is replayed. With neither a stored timestamp nor
@@ -66,8 +66,8 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
 - `notification()` is a plain function called on the event loop. Slow work in it blocks heartbeat
   replies. An exception it raises drops the connection and reconnects, which replays the same event:
   one that always fails is retried until the handler catches the exception.
-- The bare `except:` in `connect()` hides the cause of a reconnect. Print the exception there when
-  debugging one.
+- `connect()` prints only the exception behind a reconnect. Print the traceback there when debugging
+  one.
 - Avoid adding dependencies. `websockets` is pinned in `requirements.txt`, and its API changes between
   major versions (`additional_headers` was once `extra_headers`), so check `main.py` when bumping it.
 - `.replay_timestamp` is runtime state. Do not commit it. Deleting it changes where replay starts.
