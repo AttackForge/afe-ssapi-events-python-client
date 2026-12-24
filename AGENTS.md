@@ -62,7 +62,8 @@ Everything is in `main.py` (`asyncio`, with `websockets` as the only dependency)
   of the events after it, and reconnects to replay it. The wait doubles with each further failure of the
   same event, from 1 second up to 1 minute.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
-  seconds without one, the client drops the connection. The library's own pings are turned off.
+  seconds without one, not counting the time `notification()` takes, the client drops the connection. The
+  library's own pings are turned off.
 - **Reconnect:** `connect()` loops, and prints to stderr why a connection ended or could not be made. Connecting
   can take 30 seconds. The wait before the next connection is 1 second, and doubles, up to 1 minute, with
   each connection in a row that fails or ends before every subscribe request is answered. After a `401`
